@@ -3,17 +3,24 @@
 mod draw;
 mod explore;
 mod list;
+mod paint;
+mod theme;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::Position;
 
 use crate::config::Config;
 use crate::held::Held;
@@ -24,6 +31,7 @@ use crate::state::{Removed, State};
 use crate::{root, system};
 use explore::{Explore, Move};
 use list::{List, Row, Sort};
+use paint::{Hit, Targets, View};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -92,6 +100,24 @@ impl Disk {
     }
 }
 
+/// Gives the mouse back to the terminal, also after a panic.
+struct Mouse;
+
+impl Mouse {
+    fn take() -> Self {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        Self
+    }
+}
+
+impl Drop for Mouse {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 pub struct App {
     config: Config,
     state: State,
@@ -112,6 +138,12 @@ pub struct App {
     freed: u64,
     errors: Vec<String>,
     tick: usize,
+    view: View,
+    disk_view: View,
+    targets: Targets,
+    mouse: Option<Position>,
+    /// The row of the last click, for the second one of a double click.
+    clicked: Option<(Instant, usize)>,
 }
 
 impl App {
@@ -134,6 +166,11 @@ impl App {
             freed: 0,
             errors: vec![],
             tick: 0,
+            view: View::default(),
+            disk_view: View::default(),
+            targets: Targets::default(),
+            mouse: None,
+            clicked: None,
             config,
         };
         app.rescan();
@@ -164,14 +201,18 @@ impl App {
 
     /// Returns the bytes freed.
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<u64> {
+        theme::init();
+        let mut mouse = Mouse::take();
         loop {
             self.receive();
             if let Some(then) = self.unlock.take() {
+                drop(mouse);
                 ratatui::restore();
                 println!("Paths owned by root need your password.");
                 let ok = root::unlock();
                 *terminal = ratatui::init();
                 terminal.clear()?;
+                mouse = Mouse::take();
                 match then {
                     _ if !ok => self.errors.push("sudo did not accept".into()),
                     Unlock::ThenScan => self.rescan(),
@@ -188,11 +229,23 @@ impl App {
                 self.tick += 1;
                 continue;
             }
-            if let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-                && self.key(key)
-            {
-                return Ok(self.freed);
+            // The mouse sends more events than are worth a frame each.
+            loop {
+                let quit = match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
+                    Event::Mouse(m) if self.mouse(m) => return Ok(self.freed),
+                    Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => {
+                        if event::poll(Duration::ZERO)? {
+                            continue;
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                if quit {
+                    return Ok(self.freed);
+                }
+                break;
             }
         }
     }
@@ -275,6 +328,82 @@ impl App {
                 self.rescan();
                 self.errors = errors;
             }
+        }
+    }
+
+    /// Returns true to quit.
+    fn mouse(&mut self, m: MouseEvent) -> bool {
+        let at = Position::new(m.column, m.row);
+        self.mouse = Some(at);
+        match m.kind {
+            MouseEventKind::ScrollDown => self.wheel(3),
+            MouseEventKind::ScrollUp => self.wheel(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, hit)) = self.targets.at(at) {
+                    return self.click(hit);
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn wheel(&mut self, by: isize) {
+        match &mut self.mode {
+            Mode::Confirm { scroll } => *scroll = scroll.saturating_add_signed(by),
+            Mode::Help | Mode::Removing(_) => {}
+            _ => match self.tab {
+                Tab::Clean => self.view.wheel(by),
+                Tab::Disk => self.disk_view.wheel(by),
+                Tab::History => self.history_scroll = self.history_scroll.saturating_add_signed(by),
+            },
+        }
+    }
+
+    fn click(&mut self, hit: Hit) -> bool {
+        // A click elsewhere ends typing, and is not typed.
+        if matches!(self.mode, Mode::Search) && !matches!(hit, Hit::Key(KeyCode::Enter | KeyCode::Esc)) {
+            self.mode = Mode::Normal;
+        }
+        let last = self.clicked.take();
+        match hit {
+            Hit::Key(code) => return self.key(code.into()),
+            Hit::Row(n) => {
+                self.select(n);
+                let group = match self.list.current(&self.config.home) {
+                    Some(Row::Group(k)) if self.tab == Tab::Clean => Some(k),
+                    _ => None,
+                };
+                if let Some(k) = group {
+                    self.list.fold(k);
+                } else if last.is_some_and(|(when, row)| row == n && when.elapsed() < DOUBLE_CLICK) {
+                    return self.key(KeyCode::Enter.into());
+                } else {
+                    self.clicked = Some((Instant::now(), n));
+                }
+            }
+            Hit::Mark(n) => {
+                self.select(n);
+                match self.tab {
+                    Tab::Clean => {
+                        self.list.toggle(&self.config.home);
+                        self.select(n);
+                    }
+                    Tab::Disk => self.pick(),
+                    Tab::History => {}
+                }
+            }
+            Hit::Folder(path) => self.explore.go(&path),
+            Hit::Nothing => {}
+        }
+        false
+    }
+
+    fn select(&mut self, n: usize) {
+        match self.tab {
+            Tab::Clean => self.list.select(&self.config.home, n),
+            Tab::Disk => self.explore.select(n),
+            Tab::History => {}
         }
     }
 
@@ -718,6 +847,46 @@ mod tests {
         press(&mut app, "dy");
         finish(&mut app);
         assert!(!t.path().join("code/a/src").exists() && t.path().join("code/a/target").exists());
+    }
+
+    /// Clicks the first target that does this.
+    fn click_on(app: &mut App, is: impl Fn(&Hit) -> bool) {
+        screen(app, 126, 36);
+        let (area, _) = app.targets.all().into_iter().rev().find(|(_, h)| is(h)).expect("nothing to click");
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        app.mouse(MouseEvent { kind, column: area.x, row: area.y, modifiers: KeyModifiers::NONE });
+    }
+
+    #[test]
+    fn the_mouse_alone_marks_cancels_and_deletes() {
+        let t = home();
+        let mut app = app(t.path());
+        let build = app.list.rows(t.path()).iter().position(|r| matches!(r, Row::Item(p) if p.ends_with("target")));
+        let build = build.unwrap();
+        click_on(&mut app, |h| *h == Hit::Mark(build));
+        assert_eq!(app.list.marks.len(), 1);
+        assert_eq!(app.list.current_item(t.path()).unwrap().path, t.path().join("code/a/target"));
+        click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('d')));
+        // The dialog covers the rest: a click beside it does nothing.
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        app.mouse(MouseEvent { kind, column: 0, row: 35, modifiers: KeyModifiers::NONE });
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('n')));
+        assert!(matches!(app.mode, Mode::Normal) && t.path().join("code/a/target").exists());
+        click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('d')));
+        click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('y')));
+        finish(&mut app);
+        assert!(!t.path().join("code/a/target").exists() && t.path().join(".cache/uv").exists());
+    }
+
+    #[test]
+    fn a_click_while_typing_is_not_typed() {
+        let t = home();
+        let mut app = app(t.path());
+        press(&mut app, "/tar");
+        click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('s')));
+        assert_eq!((app.list.query.as_str(), app.list.sort), ("tar", Sort::Oldest));
+        assert!(matches!(app.mode, Mode::Normal));
     }
 
     #[test]

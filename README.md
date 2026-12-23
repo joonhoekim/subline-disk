@@ -7,15 +7,18 @@ It runs on Linux, in any terminal and on any distribution. It belongs to the Sub
 Subline desktop nor subline-terminal is needed.
 
 ```
- subline-disk   1 Clean  2 Disk  3 History
- ███████████▒░░░░░░░░░░░░░░░░░░░░░░ 74.1G / 316G · 2 marked, 4.7G → 233G free
+  Clean    Disk    History                                                        228G free of 316G
+ ━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────────────────────────────────
 
- ▾ Build outputs  8.6G · 12 · 2 marked
- [x]   3.6G ██████████    4d  safe     ~/code/ink/target  Rust build
- [x]   1.1G ███           2mo safe     ~/code/site/node_modules  Node dependencies
-  -    826M ██▎         today  in use   ~/code/app/target  Rust build
- ▾ Strays  2.5G · 1
- [ ]   2.5G ██████▉       4d  review   ~/old-bench !  does not belong here
+ /  Find  s  Largest first  o  Any age  r  Rescan                                    changed    size
+ ▾ Build outputs  5   2 marked · 4.7G                                                           5.6G
+ [✓] ~/code/ink/target            Rust build               safe   +1.1G      4d  ━━━━━━━━━━     3.6G
+ [✓] ~/code/site/node_modules     Node dependencies        safe             2mo  ━━━            1.1G
+  –  ~/code/app/target            Rust build             in use           today  ━━╸            826M
+ ▾ Strays  1                                                                                    2.5G
+ [ ] ~/old-bench                  does not belong here ! review              4d  ━━━━━━╸        2.5G
+
+ 2 marked · 4.7G  d  Delete…  space  Mark  a  All safe  →  Look inside             ?  Keys  q  Quit
 ```
 
 - **Clean** lists candidates. *safe* means that nothing is lost for good; *review* means look first.
@@ -48,7 +51,11 @@ sld PATH             # look at what fills PATH
 sld --list [--json]  # print the candidates; deletes nothing
 ```
 
-`space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, `?` shows all keys.
+Everything on the screen can be clicked: a box marks, a double click looks inside, the wheel scrolls. With the
+keyboard, `space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, and `?` shows all keys. To select
+text with the mouse, hold `Shift` in most terminals.
+
+The colours are made from those of the terminal, so that a light theme works as well as a dark one.
 
 ## What it finds
 

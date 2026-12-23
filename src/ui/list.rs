@@ -127,6 +127,11 @@ impl List {
         self.at = rows.get(self.index).cloned();
     }
 
+    pub fn select(&mut self, home: &Path, n: usize) {
+        self.at = self.rows(home).get(n).cloned();
+        self.index = n;
+    }
+
     /// Moves to the next or the previous group.
     pub fn jump(&mut self, home: &Path, forward: bool) {
         let rows = self.rows(home);

@@ -1,683 +1,1020 @@
-//! Drawing only: nothing here changes what the app knows, apart from clamping a scroll position.
+//! The views. Nothing here changes what the app knows, apart from keeping a scroll position in range.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Sparkline, Wrap};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use super::list::{List, Row, Sort};
-use super::{App, Mode, Tab};
+use super::paint::{
+    Buttons, Hit, Look, bar, broken, dialog, ends, fill, fit, fit_path, fit_paths, gauge, inset, left, put, right, row,
+    scrollbar,
+};
+use super::{App, Mode, Tab, theme};
 use crate::model::{Action, Item, Kind, age, days_since, human, now, short};
-use crate::walk::Is;
+use crate::state::Removed;
+use crate::walk::{Is, Node};
 use crate::{root, scan};
 
-const ACCENT: Color = Color::Cyan;
-const SAFE: Color = Color::Green;
-const REVIEW: Color = Color::Yellow;
-const DIM: Style = Style::new().add_modifier(Modifier::DIM);
-
-/// Cuts text to a width in cells, at the front when `tail`: the end of a path tells more.
-fn fit(text: &str, width: usize, tail: bool) -> String {
-    if text.width() <= width {
-        return text.into();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut left = width - 1;
-    let mut take = |c: &char| {
-        let w = c.width().unwrap_or(0);
-        let ok = w <= left;
-        left = left.saturating_sub(w);
-        ok
-    };
-    if tail {
-        let mut kept: Vec<char> = text.chars().rev().take_while(|c| take(c)).collect();
-        kept.reverse();
-        format!("…{}", kept.into_iter().collect::<String>())
-    } else {
-        format!("{}…", text.chars().take_while(|c| take(c)).collect::<String>())
-    }
-}
-
-/// Cuts a path at the front, between two names when one is left whole.
-fn fit_path(path: &str, width: usize) -> String {
-    let cut = fit(path, width, true);
-    match cut.strip_prefix('…').and_then(|rest| rest.find('/').map(|i| &rest[i..])) {
-        Some(whole) if whole.len() > 1 && cut != path => format!("…{whole}"),
-        _ => cut,
-    }
-}
-
-fn right(text: &str, width: usize) -> String {
-    format!("{}{text}", " ".repeat(width.saturating_sub(text.width())))
-}
-
-fn left(text: &str, width: usize) -> String {
-    format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
-}
-
-/// A bar with eighths of a cell.
-fn bar(part: u64, whole: u64, width: usize) -> String {
-    let eighths = if whole == 0 { 0 } else { (part as f64 / whole as f64 * width as f64 * 8.0).round() as usize };
-    let (full, rest) = (eighths.min(width * 8) / 8, eighths.min(width * 8) % 8);
-    let mut s = "█".repeat(full);
-    if rest > 0 {
-        s.push(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][rest - 1]);
-    }
-    left(&s, width)
-}
+/// Columns at the right of every table.
+const AGE: usize = 7;
+const SIZE: usize = 8;
+const BAR: usize = 10;
 
 fn size_of(i: &Item) -> String {
     i.size.map_or("…".into(), human)
+}
+
+fn age_of(changed: i64) -> String {
+    if changed > 0 { age(changed) } else { String::new() }
+}
+
+fn widths(spans: &[Span]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+fn files(n: u64) -> String {
+    if n == 1 { "1 file".into() } else { format!("{n} files") }
+}
+
+fn ago(time: i64) -> String {
+    if days_since(time) > 0 { format!("{} ago", age(time)) } else { age(time) }
 }
 
 /// `+1.2G`, or nothing for a change too small to matter.
 fn grown(i: &Item) -> Option<Span<'static>> {
     let by = i.grown().filter(|g| g.unsigned_abs() >= 1 << 20)?;
     let text = human(by.unsigned_abs());
-    Some(if by > 0 { format!("+{text}").fg(Color::Red) } else { format!("-{text}").fg(SAFE) })
+    let p = theme::get();
+    Some(if by > 0 { format!("+{text}").fg(p.gold) } else { format!("-{text}").fg(p.mint) })
 }
+
+fn state(i: &Item) -> Span<'static> {
+    let p = theme::get();
+    match (i.in_use, i.safe) {
+        (true, _) => "in use".fg(p.muted),
+        (_, true) => "safe".fg(p.mint),
+        _ => "review".fg(p.gold),
+    }
+}
+
+/// A path with the name that tells most in it brighter: the project of a build, the last name of others.
+fn path_spans(shown: String, build: bool) -> Vec<Span<'static>> {
+    let p = theme::get();
+    let end = match shown.rfind('/') {
+        Some(i) if build => i,
+        _ => shown.len(),
+    };
+    let start = shown[..end].rfind('/').map_or(0, |i| i + 1);
+    vec![
+        shown[..start].to_owned().fg(p.muted),
+        shown[start..end].to_owned().fg(p.text),
+        shown[end..].to_owned().fg(p.muted),
+    ]
+}
+
+/// A label and what it says, for the pane of details.
+fn fact(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut line = vec![left(label, 9).fg(theme::get().muted)];
+    line.extend(value);
+    Line::from(line)
+}
+
+fn fact_text(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
+    let parts = broken(value, width.saturating_sub(9));
+    parts.into_iter().enumerate().map(|(n, part)| fact(if n == 0 { label } else { "" }, vec![part.into()])).collect()
+}
+
+/// The largest things inside, with bars.
+fn contents(parts: &[(String, u64)], width: usize) -> Vec<Line<'static>> {
+    let p = theme::get();
+    let max = parts.first().map_or(0, |t| t.1);
+    let mut lines = vec![Line::default(), Line::from("Inside").fg(p.muted)];
+    for (name, size) in parts {
+        let room = width.saturating_sub(BAR + SIZE + 1);
+        lines.push(Line::from(vec![
+            left(&fit(name, room, false), room).into(),
+            format!(" {}", left(&bar(*size, max, BAR), BAR)).fg(p.blue),
+            right(&human(*size), SIZE).fg(p.muted),
+        ]));
+    }
+    lines
+}
+
+/// Keys and what they do.
+type Keys = &'static [(&'static str, &'static str)];
+
+/// Deletions of one sitting, with the time of the first.
+type Run<'a> = (i64, Vec<&'a Removed>);
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
-        let errors = (self.errors.len() as u16).min(4);
-        let [tabs, gauge, _, body, errs, foot] = Layout::vertical([
+        let p = theme::get();
+        self.targets.clear();
+        fill(f, f.area(), p.base);
+        let notes = (self.errors.len() as u16).min(4);
+        let [head, disk, body, errors, foot] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(1),
-            Constraint::Length(errors),
+            Constraint::Length(notes),
             Constraint::Length(1),
         ])
         .areas(f.area());
-        self.draw_tabs(f, tabs);
-        self.draw_gauge(f, gauge);
+        self.draw_head(f, head);
+        self.draw_disk_use(f, disk);
         match self.tab {
             Tab::Clean => self.draw_clean(f, body),
             Tab::Disk => self.draw_disk(f, body),
             Tab::History => self.draw_history(f, body),
         }
-        let shown: Vec<_> = self.errors.iter().rev().take(4).map(|e| Line::from(format!(" {e}")).red()).collect();
-        f.render_widget(Paragraph::new(shown), errs);
-        f.render_widget(self.keys(), foot);
+        for (n, e) in self.errors.iter().rev().take(4).enumerate() {
+            let area = row(errors, n as u16);
+            fill(f, area, p.side);
+            put(f, area, Line::from(vec![" ✕ ".fg(p.red).bold(), e.clone().into()]));
+            if n == 0 {
+                let mut buttons = Buttons { room: area, targets: &self.targets };
+                buttons.add_right(f, "Esc", "Dismiss", Look::Plain, KeyCode::Esc);
+            }
+        }
+        self.draw_foot(f, foot);
         match self.mode {
-            Mode::Help => draw_help(f),
+            Mode::Help => self.draw_help(f),
             Mode::Confirm { .. } => self.draw_confirm(f),
             Mode::Removing(_) => self.draw_removing(f),
             _ => {}
         }
+        self.draw_hover(f);
     }
 
-    fn draw_tabs(&self, f: &mut Frame, area: Rect) {
-        let mut line = vec![" subline-disk ".bold().fg(ACCENT), " ".into()];
-        let tabs = [(Tab::Clean, "Clean"), (Tab::Disk, "Disk"), (Tab::History, "History")];
-        for (n, (tab, name)) in tabs.into_iter().enumerate() {
-            let label = format!(" {} {name} ", n + 1);
-            line.push(if tab == self.tab { label.reversed() } else { label.dim() });
+    /// Shows what a click would reach.
+    fn draw_hover(&self, f: &mut Frame) {
+        let p = theme::get();
+        let Some((area, hit)) = self.mouse.and_then(|at| self.targets.at(at)) else { return };
+        let area = area.intersection(f.area());
+        for at in area.positions() {
+            let cell = &mut f.buffer_mut()[at];
+            match hit {
+                Hit::Nothing => {}
+                Hit::Row(_) | Hit::Mark(_) if cell.bg == p.selected => {}
+                Hit::Row(_) | Hit::Mark(_) => _ = cell.set_bg(p.hover),
+                _ if cell.bg == p.red || cell.bg == p.mint => {}
+                _ => _ = cell.set_bg(p.rule),
+            }
         }
+    }
+
+    fn draw_head(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
+        fill(f, area, p.side);
+        let mut x = area.x;
+        let tabs = [("Clean", Tab::Clean, '1'), ("Disk", Tab::Disk, '2'), ("History", Tab::History, '3')];
+        for (name, tab, key) in tabs {
+            let title = format!("  {name}  ");
+            let width = (title.len() as u16).min(area.right() - x);
+            let place = Rect { x, width, ..area };
+            put(f, place, if tab == self.tab { title.fg(p.mint).bg(p.selected).bold() } else { title.fg(p.muted) });
+            self.targets.add(place, Hit::Key(KeyCode::Char(key)));
+            x += width;
+        }
+        let rest = Rect { x, width: area.right() - x, ..area };
+        let d = &self.disk;
+        let mut text = vec![human(d.free).fg(p.text).bold(), format!(" free of {} ", human(d.total)).fg(p.muted)];
         if self.busy() && !matches!(self.mode, Mode::Removing(_)) {
             let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][self.tick % 10];
             let what = match self.explore.progress() {
-                Some((files, bytes)) => format!("{files} files · {}", human(bytes)),
-                None => "measuring".into(),
+                Some((files, _)) => format!("{files} files"),
+                None => "Measuring".into(),
             };
-            line.push(format!("  {spin} {what}").fg(ACCENT));
-        }
-        f.render_widget(Line::from(line), area);
-    }
-
-    fn draw_gauge(&self, f: &mut Frame, area: Rect) {
-        let marked = self.list.marked();
-        let chosen: u64 = marked.iter().filter_map(|i| i.size).sum::<u64>().min(self.disk.used);
-        let mut text = vec![Span::from(format!(" {} / {}", human(self.disk.used), human(self.disk.total)))];
-        if marked.is_empty() {
-            text.push(format!(" · {} free", human(self.disk.free)).dim());
-        } else {
-            text.push(format!(" · {} marked, {}", marked.len(), human(chosen)).fg(ACCENT).bold());
-            text.push(format!(" → {} free", human(self.disk.free + chosen)).fg(SAFE));
-        }
-        if self.freed > 0 {
-            text.push(format!(" · {} freed", human(self.freed)).fg(SAFE));
+            text.insert(0, format!("{spin} {what}   ").fg(p.mint));
         }
         let text = Line::from(text);
-        let width = (area.width as usize).saturating_sub(text.width() + 2).min(50);
+        if text.width() < rest.width as usize {
+            put(f, rest, text.right_aligned());
+        }
+    }
+
+    /// The whole disk as a line: what stays, what is marked, and what is free.
+    fn draw_disk_use(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
+        let area = inset(row(area, 0), 1, 0);
+        let width = area.width as usize;
+        let marked = self.marked_size().1.min(self.disk.used);
         let cells = |n: u64| {
             if self.disk.total == 0 { 0 } else { (n as f64 / self.disk.total as f64 * width as f64).round() as usize }
         };
         let used = cells(self.disk.used).min(width);
         // A small choice still shows.
-        let gone = if marked.is_empty() { 0 } else { cells(chosen).clamp(1, used.max(1)) }.min(used);
+        let gone = if marked == 0 { 0 } else { cells(marked).max(1) }.min(used);
         let full = self.disk.free < self.disk.total / 10;
-        let mut line = vec![
-            Span::from(" "),
-            "█".repeat(used - gone).fg(if full { Color::Red } else { Color::Blue }),
-            "▒".repeat(gone).fg(ACCENT),
-            "░".repeat(width - used).dim(),
-        ];
-        line.extend(text.spans);
-        f.render_widget(Line::from(line), area);
+        put(
+            f,
+            area,
+            Line::from(vec![
+                "━".repeat(used - gone).fg(if full { p.red } else { p.blue }),
+                "━".repeat(gone).fg(p.gold),
+                "━".repeat(width - used).fg(p.rule),
+            ]),
+        );
     }
 
-    fn keys(&self) -> Line<'static> {
+    fn marked_size(&self) -> (usize, u64) {
+        let marked = self.list.marked();
+        (marked.len(), marked.iter().filter_map(|i| i.size).sum())
+    }
+
+    fn draw_foot(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
+        fill(f, area, p.side);
+        let mut buttons = Buttons { room: area, targets: &self.targets };
+        let key = KeyCode::Char;
         if matches!(self.mode, Mode::Search) {
-            return Line::from(vec![
-                " / ".bold().fg(ACCENT),
-                self.list.query.clone().into(),
-                "▏".fg(ACCENT),
-                "   Enter keep · Esc clear".dim(),
-            ]);
+            buttons.add(f, "Enter", "Keep the filter", Look::Plain, KeyCode::Enter);
+            buttons.add(f, "Esc", "Clear it", Look::Plain, KeyCode::Esc);
+            return;
         }
-        let mut keys = match self.tab {
-            Tab::Clean if self.list.anchor.is_some() => {
-                vec![("j/k", "range"), ("space", "mark range"), ("Esc", "cancel")]
-            }
-            Tab::Clean => vec![
-                ("space", "mark"),
-                ("a", "all safe"),
-                ("d", "delete"),
-                ("→", "look inside"),
-                ("/", "find"),
-                ("s", "sort"),
-                ("o", "older"),
-            ],
-            Tab::Disk => vec![
-                ("→ ←", "in · out"),
-                ("space", "mark"),
-                ("d", "delete"),
-                ("s", "sort"),
-                ("r", "measure again"),
-                ("~", "home"),
-            ],
-            Tab::History => vec![("j/k", "scroll")],
+        let (count, size) = self.marked_size();
+        let chip = match (count, self.freed) {
+            (0, 0) => None,
+            (0, freed) => Some(format!(" ✓ {} freed ", human(freed)).fg(p.mint)),
+            _ => Some(format!(" {count} marked · {} ", human(size)).fg(p.ink).bg(p.mint).bold()),
         };
+        if let Some(chip) = chip {
+            let width = (chip.width() as u16).min(area.width);
+            put(f, Rect { width, ..area }, chip);
+            buttons.room = Rect { x: area.x + width, width: area.width - width, ..area };
+        }
+        if count > 0 {
+            buttons.add(f, "d", "Delete…", Look::Danger, key('d'));
+        }
+        buttons.add_right(f, "q", "Quit", Look::Plain, key('q'));
+        buttons.add_right(f, "?", "Keys", Look::Plain, key('?'));
         if root::locked() {
-            keys.push(("S", "use sudo"));
+            buttons.add_right(f, "S", "Use sudo", Look::On, key('S'));
         }
-        keys.extend([("?", "help"), ("q", "quit")]);
-        let mut line = vec![Span::from(" ")];
-        for (key, what) in keys {
-            line.extend([key.bold().fg(ACCENT), format!(" {what}  ").dim()]);
+        match self.tab {
+            Tab::Clean if self.list.anchor.is_some() => {
+                buttons.add(f, "space", "Mark the range", Look::On, key(' '));
+                buttons.add(f, "Esc", "Cancel", Look::Plain, KeyCode::Esc);
+            }
+            Tab::Clean => {
+                buttons.add(f, "space", "Mark", Look::Plain, key(' '));
+                buttons.add(f, "a", "All safe", Look::Plain, key('a'));
+                buttons.add(f, "→", "Look inside", Look::Plain, KeyCode::Right);
+            }
+            Tab::Disk => {
+                buttons.add(f, "space", "Mark", Look::Plain, key(' '));
+                buttons.add(f, "→", "Open", Look::Plain, KeyCode::Right);
+                buttons.add(f, "←", "Up", Look::Plain, KeyCode::Left);
+                buttons.add(f, "~", "Home", Look::Plain, key('~'));
+            }
+            Tab::History => {}
         }
-        Line::from(line)
+        if count > 0 {
+            buttons.add(f, "u", "Unmark all", Look::Plain, key('u'));
+        }
     }
 
     /// Splits off a pane for details: at the right on a wide screen, below on a tall one.
-    fn split(area: Rect) -> (Rect, Option<Rect>) {
-        if area.width >= 118 {
-            let [a, b] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(46)]).areas(area);
-            (a, Some(b))
-        } else if area.height >= 18 {
-            let [a, b] = Layout::vertical([Constraint::Fill(1), Constraint::Length(7)]).areas(area);
-            (a, Some(b))
+    fn split(f: &mut Frame, area: Rect) -> (Rect, Option<Rect>) {
+        let p = theme::get();
+        let (area, side) = if area.width >= 110 {
+            let width = (area.width / 3).clamp(40, 60);
+            let [a, b] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(width)]).areas(area);
+            (a, b)
+        } else if area.height >= 20 {
+            let [a, b] = Layout::vertical([Constraint::Fill(1), Constraint::Length(8)]).areas(area);
+            (a, b)
         } else {
-            (area, None)
-        }
+            return (area, None);
+        };
+        fill(f, side, p.side);
+        (area, Some(inset(side, 2, 1)))
     }
 
     fn draw_clean(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
         let home = &self.config.home;
-        let (area, side) = Self::split(area);
+        let (area, side) = Self::split(f, area);
         let rows = self.list.rows(home);
         let (_, at) = self.list.cursor(&rows);
+        let width = area.width as usize;
 
-        let sort = match self.list.sort {
-            Sort::Size => "largest first",
-            Sort::Oldest => "oldest first",
-            Sort::Grown => "most grown first",
-            Sort::Name => "by name",
-        };
-        let mut head = vec![format!(" {sort}").dim()];
-        if self.list.min_age > 0 {
-            head.push(format!(" · untouched for {} days", self.list.min_age).fg(ACCENT));
-        }
-        if !self.list.query.is_empty() {
-            head.push(format!(" · /{}", self.list.query).fg(ACCENT));
-        }
-        let [top, area] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-        f.render_widget(Line::from(head), top);
-
+        self.draw_filters(f, row(area, 0));
+        let area = Rect { y: area.y + 2.min(area.height), height: area.height.saturating_sub(2), ..area };
         if rows.is_empty() {
             let text = if self.scan.is_some() {
                 "Looking…"
             } else if self.list.query.is_empty() && self.list.min_age == 0 {
-                "Nothing to clean. Press 2 to look at the disk itself."
+                "Nothing to clean. The Disk tab shows what fills the disk."
             } else {
                 "Nothing matches. Esc clears the filter."
             };
-            f.render_widget(Paragraph::new(format!(" {text}")).dim(), area);
+            put(f, area, format!("  {text}").fg(p.muted));
         }
 
+        let first = self.view.first(Path::new(""), rows.len(), at, area.height);
+        let on_screen = || rows.iter().enumerate().skip(first).take(area.height as usize);
         let biggest = self.list.items.iter().filter_map(|i| i.size).max().unwrap_or(0);
         // The column takes room only when there is something to say.
         let growth = self.list.items.iter().any(|i| grown(i).is_some());
+        // Notes line up right of the longest path, unless that leaves no room for them.
+        let items: Vec<&Item> =
+            on_screen().filter_map(|(_, r)| if let Row::Item(p) = r { self.list.get(p) } else { None }).collect();
+        let room = |i: &Item| width.saturating_sub(5 + widths(&self.item_end(i, biggest, growth, width)));
+        let room = items.iter().map(|i| room(i)).min().unwrap_or(0);
+        let paths: Vec<String> = items.iter().map(|i| short(home, &i.path)).collect();
+        let longest = paths.iter().map(|p| p.width()).max().unwrap_or(0);
+        let mut paths = fit_paths(&paths, room).into_iter();
         let range = self.list.anchor.as_ref().and_then(|a| rows.iter().position(|r| r == a));
         let range = range.map(|a| a.min(at)..=a.max(at));
-        for (y, n) in window(rows.len(), at, area.height) {
-            let line = match &rows[n] {
-                Row::Group(k) => self.group_line(home, *k),
+
+        for (n, what) in on_screen() {
+            let place = row(area, (n - first) as u16);
+            let mut color = if matches!(what, Row::Group(_)) { p.side } else { p.base };
+            if n == at || range.as_ref().is_some_and(|r| r.contains(&n)) {
+                color = p.selected;
+            }
+            fill(f, place, color);
+            self.targets.add(place, Hit::Row(n));
+            let line = match what {
+                Row::Group(k) => self.group_line(*k, width),
                 Row::Small(k) => {
                     let small = self.list.group(home, *k).1;
-                    let text = format!(
-                        "    {}  {} below 1M (z shows them)",
-                        right(&human(List::total(&small)), 6),
-                        small.len()
-                    );
-                    Line::from(text).dim()
+                    let text = format!("     {} below 1M", small.len()).fg(p.muted);
+                    ends(vec![text], vec![format!("{} ", right(&human(List::total(&small)), SIZE)).fg(p.muted)], width)
                 }
-                Row::Item(p) => {
-                    let Some(i) = self.list.get(p) else { continue };
-                    self.item_line(home, i, biggest, growth, area.width as usize)
+                Row::Item(path) => {
+                    let Some(i) = self.list.get(path) else { continue };
+                    self.targets.add(Rect { width: 5.min(place.width), ..place }, Hit::Mark(n));
+                    let end = self.item_end(i, biggest, growth, width);
+                    self.item_line(i, paths.next().unwrap_or_default(), longest, end, width, n == at)
                 }
             };
-            let row = Rect { y: area.y + y, height: 1, ..area };
-            let marked = range.as_ref().is_some_and(|r| r.contains(&n));
-            draw_row(f, row, line, n == at, marked);
+            put(f, place, line);
         }
-        scrollbar(f, area, rows.len(), at);
+        scrollbar(f, area, rows.len(), first);
 
         if let Some(side) = side {
             let lines = match rows.get(at) {
-                Some(Row::Item(p)) => self.list.get(p).map(|i| self.details(i, side)),
-                Some(Row::Group(k)) => Some(vec![Line::from(k.label()).bold(), Line::from(about(*k)).dim()]),
-                _ => None,
+                Some(Row::Item(path)) => self.list.get(path).map(|i| self.details(i, side)),
+                Some(Row::Group(k) | Row::Small(k)) => Some(self.group_details(*k, side)),
+                None => None,
             };
-            draw_side(f, side, lines.unwrap_or_default());
+            f.render_widget(Paragraph::new(lines.unwrap_or_default()), side);
         }
     }
 
-    fn group_line(&self, home: &Path, kind: Kind) -> Line<'static> {
-        let (shown, small) = self.list.group(home, kind);
+    /// What decides which rows show and in which order.
+    fn draw_filters(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
+        let key = KeyCode::Char;
+        let mut buttons = Buttons { room: area, targets: &self.targets };
+        let look = |on: bool| if on { Look::On } else { Look::Plain };
+        let typing = matches!(self.mode, Mode::Search);
+        if typing || !self.list.query.is_empty() {
+            let text = format!("{}{}", self.list.query, if typing { "▏" } else { "" });
+            buttons.add(f, "/", &fit(&text, (area.width as usize).saturating_sub(8), true), Look::On, key('/'));
+        } else {
+            buttons.add(f, "/", "Find", Look::Plain, key('/'));
+        }
+        let sort = match self.list.sort {
+            Sort::Size => "Largest first",
+            Sort::Oldest => "Oldest first",
+            Sort::Grown => "Most grown first",
+            Sort::Name => "By name",
+        };
+        buttons.add(f, "s", sort, look(self.list.sort != Sort::Size), key('s'));
+        let age = match self.list.min_age {
+            0 => "Any age".into(),
+            days => format!("Older than {days}d"),
+        };
+        buttons.add(f, "o", &age, look(self.list.min_age > 0), key('o'));
+        buttons.add(f, "r", "Rescan", Look::Plain, key('r'));
+        // Names of the columns, when there is room left.
+        let names = format!("{}{} ", right("changed", AGE + 1), right("size", SIZE));
+        if names.len() <= buttons.room.width as usize {
+            put(f, buttons.room, Line::from(names.fg(p.muted)).right_aligned());
+        }
+    }
+
+    fn group_line(&self, kind: Kind, width: usize) -> Line<'static> {
+        let p = theme::get();
+        let (shown, small) = self.list.group(&self.config.home, kind);
         let all: Vec<&Item> = shown.iter().chain(&small).copied().collect();
-        let marked = all.iter().filter(|i| self.list.marks.contains(&i.path)).count();
+        let marked: Vec<&Item> = all.iter().filter(|i| self.list.marks.contains(&i.path)).copied().collect();
         let arrow = if self.list.is_folded(kind) { "▸" } else { "▾" };
         let mut line = vec![
-            format!(" {arrow} {}", kind.label()).bold(),
-            format!("  {} · {}", human(List::total(&all)), all.len()).dim(),
+            format!(" {arrow} ").fg(p.muted),
+            kind.label().fg(p.text).bold(),
+            format!("  {}", all.len()).fg(p.muted),
         ];
-        if marked > 0 {
-            line.push(format!(" · {} marked", marked).fg(ACCENT));
+        if !marked.is_empty() {
+            line.push(format!("   {} marked · {}", marked.len(), human(List::total(&marked))).fg(p.mint));
         }
-        Line::from(line)
+        ends(line, vec![format!("{} ", right(&human(List::total(&all)), SIZE)).fg(p.text).bold()], width)
     }
 
-    fn item_line(&self, home: &Path, i: &Item, biggest: u64, growth: bool, width: usize) -> Line<'static> {
-        let mark = if i.in_use {
-            "  - ".dim()
-        } else if self.list.marks.contains(&i.path) {
-            " [x]".bold().fg(ACCENT)
-        } else {
-            " [ ]".dim()
-        };
-        let (state, color) = match (i.in_use, i.safe) {
-            (true, _) => ("in use", Color::DarkGray),
-            (_, true) => ("safe", SAFE),
-            _ => ("review", REVIEW),
-        };
-        let wide = width >= 84;
-        let mut line = vec![mark, format!(" {}", right(&size_of(i), 6)).bold()];
-        if wide {
-            line.push(format!(" {}", bar(i.size.unwrap_or(0), biggest, 10)).fg(color));
+    fn mark(&self, i: &Item, marked: bool) -> Span<'static> {
+        let p = theme::get();
+        match (i.in_use, marked) {
+            (true, _) => "  –  ".fg(p.muted),
+            (_, true) => " [✓] ".fg(if i.safe { p.mint } else { p.gold }).bold(),
+            _ => " [ ] ".fg(p.muted),
         }
-        line.push(format!(" {}", right(&if i.changed > 0 { age(i.changed) } else { String::new() }, 6)).dim());
-        if wide && growth {
+    }
+
+    /// The columns at the right of a row.
+    fn item_end(&self, i: &Item, biggest: u64, growth: bool, width: usize) -> Vec<Span<'static>> {
+        let p = theme::get();
+        let state = state(i);
+        let mut end = vec![
+            if i.warnings.is_empty() { "   ".into() } else { " ! ".fg(p.red).bold() },
+            " ".repeat(6usize.saturating_sub(state.width())).into(),
+            state,
+        ];
+        if growth && width >= 74 {
             let g = grown(i).unwrap_or_default();
-            line.push(Span::from(" ".repeat(8usize.saturating_sub(g.width()))));
-            line.push(g);
+            end.extend([" ".repeat(8usize.saturating_sub(g.width())).into(), g]);
         }
-        line.push(format!("  {} ", left(state, 7)).fg(color));
-        let used: usize = line.iter().map(Span::width).sum();
-        let room = width.saturating_sub(used + 2);
-        let path = fit_path(&short(home, &i.path), room);
-        let rest = room.saturating_sub(path.width() + 2);
-        let warned = if i.warnings.is_empty() { "" } else { " !" };
-        line.push(if i.in_use { path.dim() } else { path.into() });
-        line.push(warned.bold().fg(Color::Red));
+        end.push(right(&age_of(i.changed), AGE).fg(p.muted));
+        if width >= 90 {
+            end.push(format!("  {}", left(&bar(i.size.unwrap_or(0), biggest, BAR), BAR)).fg(p.blue));
+        }
+        end.push(right(&size_of(i), SIZE).fg(if i.in_use { p.muted } else { p.text }).bold());
+        end.push(" ".into());
+        end
+    }
+
+    fn item_line(
+        &self,
+        i: &Item,
+        path: String,
+        longest: usize,
+        end: Vec<Span<'static>>,
+        width: usize,
+        on: bool,
+    ) -> Line<'static> {
+        let p = theme::get();
+        let mut line = vec![self.mark(i, self.list.marks.contains(&i.path))];
+        let room = width.saturating_sub(5 + widths(&end));
+        let used = path.width();
+        if i.in_use {
+            line.push(path.fg(p.muted));
+        } else {
+            line.extend(path_spans(path, i.kind == Kind::Build));
+        }
+        if on {
+            line[2..].iter_mut().take(1).for_each(|s| s.style = s.style.fg(p.mint).bold());
+        }
         // The note fills what the path leaves, if that is enough to read it.
-        if rest >= 14 && !i.note.is_empty() {
-            line.push(format!("  {}", fit(&i.note, rest - 2, false)).dim());
+        let start = longest.min(room * 3 / 5).max(used) + 2;
+        if room >= start + 10 {
+            let note = i.note.split(';').next().unwrap_or_default();
+            line.push(" ".repeat(start - used).into());
+            line.push(fit(note, room - start, false).fg(p.muted));
         }
-        Line::from(line)
+        ends(line, end, width)
+    }
+
+    /// The name of a path in full, broken into lines, and what is above it.
+    fn title(&self, path: &Path, width: usize) -> Vec<Line<'static>> {
+        let p = theme::get();
+        let shown = short(&self.config.home, path);
+        let (above, name) = shown.rsplit_once('/').map_or(("", shown.as_str()), |(a, n)| (a, n));
+        let mut v: Vec<_> = broken(name, width).into_iter().map(|l| Line::from(l.fg(p.mint).bold())).collect();
+        if !above.is_empty() {
+            v.extend(broken(&format!("in {above}"), width).into_iter().map(|l| Line::from(l.fg(p.muted))));
+        }
+        v
     }
 
     fn details(&self, i: &Item, area: Rect) -> Vec<Line<'static>> {
-        let mut v = vec![Line::from(short(&self.config.home, &i.path)).bold()];
+        let p = theme::get();
+        let (width, tall) = (area.width as usize, area.height > 10);
+        let mut v = self.title(&i.path, width);
+        if tall {
+            v.push(Line::default());
+        }
+        v.push(match (i.in_use, i.safe) {
+            (true, _) => Line::from("● In use by a running process, so it stays").fg(p.muted),
+            (_, true) => Line::from("● Safe to delete").fg(p.mint),
+            _ => Line::from("● Look before deleting").fg(p.gold),
+        });
         for w in &i.warnings {
-            v.push(Line::from(format!("! {w}")).fg(Color::Red));
+            v.extend(broken(&format!("! {w}"), width).into_iter().map(|l| Line::from(l.fg(p.red))));
         }
-        if !i.note.is_empty() {
-            v.push(i.note.clone().into());
+        if tall {
+            v.push(Line::default());
         }
-        let state = match (i.in_use, i.safe) {
-            (true, _) => "a running process uses it; it stays".dim(),
-            (_, true) => "safe to delete".fg(SAFE),
-            _ => "look before deleting".fg(REVIEW),
-        };
-        v.push(Line::from(state));
-        if let Action::Run { command, root } = &i.action {
-            v.push(format!("runs: {}{}", if *root { "sudo " } else { "" }, command.join(" ")).into());
-        } else if i.root {
-            v.push("deleted through sudo".into());
+        v.extend(fact_text("What", &i.note, width));
+        let within = if i.files > 0 { format!(" in {}", files(i.files)) } else { String::new() };
+        v.push(fact("Size", vec![size_of(i).bold(), within.fg(p.muted)]));
+        if i.changed > 0 {
+            v.push(fact("Changed", vec![ago(i.changed).into()]));
+        }
+        if let Some(g) = grown(i) {
+            v.push(fact("Growth", vec![g, " since the last scan".fg(p.muted)]));
         }
         if !i.restore.is_empty() {
-            v.push(format!("to get it back: {}", i.restore).into());
+            v.extend(fact_text("Restore", &i.restore, width));
         }
-        let mut facts = vec![size_of(i)];
-        if i.files > 0 {
-            facts.push(format!("{} files", i.files));
+        if let Action::Run { command, root } = &i.action {
+            v.extend(fact_text("Runs", &format!("{}{}", if *root { "sudo " } else { "" }, command.join(" ")), width));
+        } else if i.root {
+            v.push(fact("Owner", vec!["root; deleted through sudo".into()]));
         }
-        if i.changed > 0 {
-            facts.push(format!("last change {}", age(i.changed)));
+        if tall && !i.top.is_empty() {
+            v.extend(contents(&i.top, width));
         }
-        let mut line = vec![Span::from(facts.join(" · ")).dim()];
-        if let Some(g) = grown(i) {
-            line.extend([" · ".dim(), g, " since the last scan".dim()]);
-        }
-        v.push(Line::from(line));
-        // Below the list there is no room for the contents.
-        if area.height > 10 && !i.top.is_empty() {
-            v.push(Line::default());
-            let width = (area.width as usize).saturating_sub(4);
-            let max = i.top.first().map_or(0, |t| t.1);
-            for (name, size) in &i.top {
-                let name = left(&fit(name, width.saturating_sub(17), false), width.saturating_sub(17));
-                let line = vec![
-                    format!("{} ", right(&human(*size), 6)).dim(),
-                    bar(*size, max, 8).fg(Color::Blue),
-                    format!(" {name}").into(),
-                ];
-                v.push(Line::from(line));
+        v
+    }
+
+    fn group_details(&self, kind: Kind, area: Rect) -> Vec<Line<'static>> {
+        let p = theme::get();
+        let (shown, small) = self.list.group(&self.config.home, kind);
+        let all: Vec<&Item> = shown.into_iter().chain(small).collect();
+        let mut v = vec![Line::from(kind.label().fg(p.mint).bold())];
+        v.extend(wrapped(about(kind), area.width as usize).into_iter().map(|l| Line::from(l.fg(p.muted))));
+        v.push(Line::default());
+        type Test = fn(&Item) -> bool;
+        let parts: [(&str, Color, Test); 3] = [
+            ("Safe", p.mint, |i| i.safe && !i.in_use),
+            ("Review", p.gold, |i| !i.safe && !i.in_use),
+            ("In use", p.muted, |i| i.in_use),
+        ];
+        for (name, color, is) in parts {
+            let some: Vec<&Item> = all.iter().filter(|i| is(i)).copied().collect();
+            if !some.is_empty() {
+                let size = right(&human(List::total(&some)), 6).fg(color).bold();
+                v.push(fact(name, vec![size, format!("   {}", some.len()).fg(p.muted)]));
             }
         }
         v
     }
 
     fn draw_disk(&mut self, f: &mut Frame, area: Rect) {
-        let home = &self.config.home;
-        let [top, area] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        let p = theme::get();
         if let Some((files, bytes)) = self.explore.progress() {
-            let text = vec![
-                Line::from(format!(" Measuring {}", short(home, &self.explore.base))),
-                Line::from(format!(" {files} files, {}", human(bytes))).fg(ACCENT),
-                Line::from(" Esc stops").dim(),
-            ];
-            f.render_widget(Paragraph::new(text), area);
+            let area = inset(area, 2, 1);
+            let base = short(&self.config.home, &self.explore.base);
+            put(f, row(area, 0), Line::from(vec!["Measuring ".into(), base.bold()]));
+            put(f, row(area, 1), format!("{files} files · {}", human(bytes)).fg(p.mint));
+            let mut buttons = Buttons { room: row(area, 3), targets: &self.targets };
+            buttons.add(f, "Esc", "Stop", Look::Plain, KeyCode::Esc);
             return;
         }
         let Some(here) = self.explore.here() else {
-            f.render_widget(Paragraph::new(" Not readable. r measures again.").dim(), area);
+            let area = inset(area, 2, 1);
+            put(f, area, "Not measured.".fg(p.muted));
+            let mut buttons = Buttons { room: row(area, 2), targets: &self.targets };
+            buttons.add(f, "r", "Measure", Look::Plain, KeyCode::Char('r'));
             return;
         };
         let folder = self.explore.folder();
-        let head = vec![
-            format!(" {}", fit_path(&short(home, &folder), (top.width as usize).saturating_sub(30))).bold(),
-            format!("  {} · {} files", human(here.size), here.files).dim(),
-        ];
-        f.render_widget(Line::from(head), top);
-        let (area, side) = Self::split(area);
+        let (area, side) = Self::split(f, area);
+        let width = area.width as usize;
+        self.draw_crumbs(f, row(area, 0), &folder);
+        let area = Rect { y: area.y + 2.min(area.height), height: area.height.saturating_sub(2), ..area };
+
         let children = self.explore.children();
         let at = self.explore.cursor();
-        let whole = here.size.max(1);
+        let first = self.disk_view.first(&folder, children.len(), at, area.height);
         let biggest = children.iter().map(|n| n.size).max().unwrap_or(0);
-        for (y, n) in window(children.len(), at, area.height) {
-            let node = children[n];
-            let path = folder.join(&node.name);
-            let known = (node.is != Is::Small).then(|| self.list.get(&path)).flatten();
-            let marked = node.is != Is::Small && path.ancestors().any(|a| self.list.marks.contains(a));
-            let name = match node.is {
-                Is::Dir => format!("{}/", node.name).into(),
-                Is::File => Span::from(node.name.clone()),
-                Is::Link => format!("{} (link)", node.name).dim(),
-                Is::Small => scan::small(node.files).dim(),
-                Is::Mount => format!("{}/ (another filesystem)", node.name).dim(),
-                Is::Denied => format!("{}/ (not readable)", node.name).fg(Color::Red),
-            };
-            let color = if known.is_some_and(|i| i.safe) { SAFE } else { Color::Blue };
-            let mut line = vec![
-                if marked { " [x]".bold().fg(ACCENT) } else { "    ".into() },
-                format!(" {}", right(&human(node.size), 6)).bold(),
-                format!(" {:>3}%", node.size * 100 / whole).dim(),
-                format!(" {}", bar(node.size, biggest, 14)).fg(color),
-                format!(" {}  ", right(&if node.changed > 0 { age(node.changed) } else { String::new() }, 6)).dim(),
-                name,
-            ];
-            if let Some(i) = known {
-                let state = if i.safe { "safe".fg(SAFE) } else { "review".fg(REVIEW) };
-                line.extend(["  ".into(), state, format!(" {}", i.note).dim()]);
-            } else if node.is == Is::Dir {
-                let inside: Vec<&Item> = self
-                    .list
-                    .items
-                    .iter()
-                    .filter(|i| i.deletes() && i.safe && !i.in_use && i.path.starts_with(&path))
-                    .collect();
-                let size = List::total(&inside);
-                if size >= 1 << 20 {
-                    line.push(format!("  {} to clean", human(size)).fg(SAFE));
-                }
-            }
-            draw_row(f, Rect { y: area.y + y, height: 1, ..area }, Line::from(line), n == at, false);
+        if children.is_empty() {
+            put(f, area, "  Empty.".fg(p.muted));
         }
-        scrollbar(f, area, children.len(), at);
-        let Some(side) = side else { return };
-        let mut lines = vec![];
-        if let Some(node) = children.get(at) {
-            let path = folder.join(&node.name);
-            match self.list.get(&path) {
-                Some(i) if node.is != Is::Small => lines = self.details(i, side),
-                _ => {
-                    let label = if node.is == Is::Small { scan::small(node.files) } else { short(home, &path) };
-                    lines.push(Line::from(label).bold());
-                    let facts =
-                        format!("{} · {} files · last change {}", human(node.size), node.files, age(node.changed));
-                    lines.push(Line::from(facts).dim());
-                    if side.height > 10 && !node.children.is_empty() {
-                        lines.push(Line::default());
-                        let width = (side.width as usize).saturating_sub(4);
-                        for c in node.children.iter().take(14) {
-                            let name = if c.is == Is::Small { scan::small(c.files) } else { c.name.clone() };
-                            let line = vec![
-                                format!("{} ", right(&human(c.size), 6)).dim(),
-                                bar(c.size, node.children[0].size, 8).fg(Color::Blue),
-                                format!(" {}", fit(&name, width.saturating_sub(17), false)).into(),
-                            ];
-                            lines.push(Line::from(line));
-                        }
-                    }
-                }
+        for (n, node) in children.iter().enumerate().skip(first).take(area.height as usize) {
+            let place = row(area, (n - first) as u16);
+            fill(f, place, if n == at { p.selected } else { p.base });
+            self.targets.add(place, Hit::Row(n));
+            if node.is != Is::Small {
+                self.targets.add(Rect { width: 5.min(place.width), ..place }, Hit::Mark(n));
+            }
+            put(f, place, self.node_line(node, &folder.join(&node.name), here.size, biggest, width, n == at));
+        }
+        scrollbar(f, area, children.len(), first);
+
+        let (Some(side), Some(node)) = (side, children.get(at)) else { return };
+        let path = folder.join(&node.name);
+        let lines = match self.list.get(&path) {
+            Some(i) if node.is != Is::Small => self.details(i, side),
+            _ => self.node_details(node, &path, side),
+        };
+        f.render_widget(Paragraph::new(lines), side);
+    }
+
+    /// The path of the folder on screen, each part of which can be clicked.
+    fn draw_crumbs(&self, f: &mut Frame, area: Rect, folder: &Path) {
+        let p = theme::get();
+        let mut buttons = Buttons { room: area, targets: &self.targets };
+        let sort = if self.explore.by_age { "Oldest first" } else { "Largest first" };
+        let look = if self.explore.by_age { Look::On } else { Look::Plain };
+        if area.width >= 60 {
+            buttons.add_right(f, "r", "Rescan", Look::Plain, KeyCode::Char('r'));
+            buttons.add_right(f, "s", sort, look, KeyCode::Char('s'));
+        }
+        let room = Rect { x: buttons.room.x + 1, width: buttons.room.width.saturating_sub(1), ..area };
+        let mut parts: Vec<(String, PathBuf)> = vec![];
+        let mut path = PathBuf::new();
+        for c in folder.components() {
+            path.push(c);
+            parts.push((c.as_os_str().to_string_lossy().into_owned(), path.clone()));
+        }
+        // The last names matter most.
+        let wide = |parts: &[(String, PathBuf)]| parts.iter().map(|(n, _)| n.width() + 3).sum::<usize>();
+        let mut from = 0;
+        while from + 1 < parts.len() && wide(&parts[from..]) > room.width as usize {
+            from += 1;
+        }
+        let mut x = room.x;
+        for (n, (name, path)) in parts.iter().enumerate().skip(from) {
+            let last = n + 1 == parts.len();
+            let name = fit(name, (room.right() - x) as usize, false);
+            let place = Rect { x, width: name.width() as u16, ..room };
+            put(f, place, if last { name.fg(p.mint).bold() } else { name.fg(p.text) });
+            self.targets.add(place, Hit::Folder(path.clone()));
+            x += place.width;
+            if !last {
+                let place = Rect { x, width: 3.min(room.right() - x), ..room };
+                put(f, place, " › ".fg(p.muted));
+                x += place.width;
             }
         }
-        draw_side(f, side, lines);
+    }
+
+    fn node_line(&self, node: &Node, path: &Path, whole: u64, biggest: u64, width: usize, on: bool) -> Line<'static> {
+        let p = theme::get();
+        let known = (node.is != Is::Small).then(|| self.list.get(path)).flatten();
+        let marked = node.is != Is::Small && path.ancestors().any(|a| self.list.marks.contains(a));
+        let mut end = vec![right(&age_of(node.changed), AGE).fg(p.muted)];
+        if width >= 64 {
+            end.push(format!("  {}", left(&bar(node.size, biggest, BAR), BAR)).fg(p.blue));
+            end.push(format!("{:>4}%", node.size * 100 / whole.max(1)).fg(p.muted));
+        }
+        end.push(format!("{} ", right(&human(node.size), SIZE)).bold());
+
+        let mark = match known {
+            _ if node.is == Is::Small => "     ".into(),
+            Some(i) => self.mark(i, marked),
+            None if marked => " [✓] ".fg(p.gold).bold(),
+            None => " [ ] ".fg(p.muted),
+        };
+        let mut notes = vec![];
+        let (name, color) = match node.is {
+            Is::Dir => (format!("{}/", node.name), p.text),
+            Is::File => (node.name.clone(), p.text),
+            Is::Link => (node.name.clone(), p.muted),
+            Is::Small => (scan::small(node.files), p.muted),
+            Is::Mount | Is::Denied => (format!("{}/", node.name), p.muted),
+        };
+        match node.is {
+            Is::Link => notes.push("  link".fg(p.muted)),
+            Is::Mount => notes.push("  another filesystem".fg(p.muted)),
+            Is::Denied => notes.push("  not readable".fg(p.red)),
+            _ => {}
+        }
+        if let Some(i) = known {
+            notes.extend(["  ".into(), state(i)]);
+        } else if node.is == Is::Dir {
+            let is = |i: &&Item| i.deletes() && i.safe && !i.in_use && i.path.starts_with(path);
+            let inside: Vec<&Item> = self.list.items.iter().filter(is).collect();
+            let size = List::total(&inside);
+            if size >= 1 << 20 {
+                notes.push(format!("  {} safe inside", human(size)).fg(p.mint));
+            }
+        }
+        let room = width.saturating_sub(5 + widths(&end));
+        if widths(&notes) + name.width().min(12) > room {
+            notes.clear();
+        }
+        let name = fit(&name, room - widths(&notes), false);
+        let mut line = vec![mark, if on { name.fg(p.mint).bold() } else { name.fg(color) }];
+        line.extend(notes);
+        ends(line, end, width)
+    }
+
+    fn node_details(&self, node: &Node, path: &Path, area: Rect) -> Vec<Line<'static>> {
+        let p = theme::get();
+        let (width, tall) = (area.width as usize, area.height > 10);
+        let mut v = if node.is == Is::Small {
+            vec![Line::from(scan::small(node.files).fg(p.mint).bold())]
+        } else {
+            self.title(path, width)
+        };
+        if tall {
+            v.push(Line::default());
+        }
+        v.push(fact("Size", vec![human(node.size).bold(), format!(" in {}", files(node.files)).fg(p.muted)]));
+        if node.changed > 0 {
+            v.push(fact("Changed", vec![ago(node.changed).into()]));
+        }
+        if tall && !node.children.is_empty() {
+            let name = |c: &Node| if c.is == Is::Small { scan::small(c.files) } else { c.name.clone() };
+            let parts: Vec<_> = node.children.iter().take(14).map(|c| (name(c), c.size)).collect();
+            v.extend(contents(&parts, width));
+        }
+        v
     }
 
     fn draw_history(&mut self, f: &mut Frame, area: Rect) {
-        let home = &self.config.home;
-        let [chart, area] =
-            Layout::vertical([Constraint::Length(if area.height > 14 { 7 } else { 0 }), Constraint::Fill(1)])
-                .areas(area);
-        // One column for each day, the days without a scan filled from the one before.
-        let days = &self.state.days;
-        if chart.height > 0 && days.len() > 1 {
-            let block = Block::bordered().border_type(BorderType::Rounded).border_style(DIM);
-            let block = block.title(" Used, by day ");
-            let last = days[days.len() - 1].day;
-            let width = i64::from(chart.width.saturating_sub(2));
-            let at = |day: i64| days.iter().rev().find(|d| d.day <= day).map(|d| d.used);
-            let used: Vec<u64> = (last - width + 1..=last).filter_map(at).collect();
-            // From zero the changes would not show.
-            let low = used.iter().min().copied().unwrap_or(0) * 9 / 10;
-            let data: Vec<u64> = used.iter().map(|u| (u - low) >> 20).collect();
-            f.render_widget(Sparkline::default().data(data).style(Color::Blue).block(block), chart);
-        } else if chart.height > 0 {
-            let text = " Scan again on another day to see how usage changes.";
-            f.render_widget(Paragraph::new(text).dim(), chart);
+        let p = theme::get();
+        let tall = area.height > 16;
+        let [chart, _, area] = Layout::vertical([
+            Constraint::Length(if tall { 9 } else { 0 }),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        if tall {
+            fill(f, chart, p.side);
+            self.draw_days(f, inset(chart, 2, 1));
         }
-        let total: u64 = self.history.iter().map(|r| r.size).sum();
-        let mut lines = vec![Line::from(format!(" {} freed so far", human(total))).bold()];
-        let mut runs = vec![];
+        let width = area.width as usize;
+        let mut runs: Vec<Run> = vec![];
         for r in &self.history {
             // Newest first; deletions within ten minutes are one run.
             match runs.last_mut() {
                 Some((time, rs)) if *time - r.time < 600 => {
                     *time = r.time;
-                    rs
+                    rs.push(r);
                 }
-                _ => {
-                    runs.push((r.time, vec![]));
-                    &mut runs.last_mut().expect("just pushed").1
-                }
+                _ => runs.push((r.time, vec![r])),
             }
-            .push(r);
         }
+        let mut lines = vec![];
         for (time, rs) in &mut runs {
             rs.sort_by_key(|r| std::cmp::Reverse(r.size));
-            let when = if days_since(*time) == 0 {
-                let minutes = (now() - *time) / 60;
-                if minutes < 60 { format!("{} min ago", minutes) } else { format!("{} h ago", minutes / 60) }
-            } else {
-                format!("{} ago", age(*time))
+            let minutes = (now() - *time) / 60;
+            let when = match minutes {
+                0 => "Just now".into(),
+                m if m < 60 => format!("{m} min ago"),
+                m if m < 1440 => format!("{} h ago", m / 60),
+                _ => ago(*time),
             };
-            let size = human(rs.iter().map(|r| r.size).sum());
-            lines.push(Line::default());
-            lines.push(Line::from(vec![format!(" {when}").bold(), format!("  {size} · {} items", rs.len()).fg(SAFE)]));
+            let end = |size: u64| format!("{} ", right(&human(size), SIZE));
+            let head = vec!["  ".into(), when.bold(), format!("  {}", rs.len()).fg(p.muted)];
+            let total = rs.iter().map(|r| r.size).sum();
+            lines.push(ends(head, vec![end(total).fg(p.mint).bold()], width).bg(p.side));
             for r in rs.iter().take(8) {
-                lines.push(Line::from(vec![
-                    format!("   {}  ", right(&human(r.size), 6)).dim(),
-                    short(home, &r.path).into(),
-                ]));
+                let path = fit_path(&short(&self.config.home, &r.path), width.saturating_sub(SIZE + 6));
+                let mut line = vec!["    ".into()];
+                line.extend(path_spans(path, false));
+                lines.push(ends(line, vec![end(r.size).fg(p.muted)], width));
             }
             if rs.len() > 8 {
-                lines.push(Line::from(format!("           and {} more", rs.len() - 8)).dim());
+                let rest = rs[8..].iter().map(|r| r.size).sum();
+                let more = format!("    {} more", rs.len() - 8).fg(p.muted);
+                lines.push(ends(vec![more], vec![end(rest).fg(p.muted)], width));
             }
         }
-        self.history_scroll = self.history_scroll.min(lines.len().saturating_sub(area.height as usize));
+        if lines.is_empty() {
+            lines.push(Line::from("  Nothing deleted yet.".fg(p.muted)));
+        }
+        let len = lines.len();
+        self.history_scroll = self.history_scroll.min(len.saturating_sub(area.height as usize));
         f.render_widget(Paragraph::new(lines).scroll((self.history_scroll as u16, 0)), area);
+        scrollbar(f, area, len, self.history_scroll);
+    }
+
+    /// What the disk held on each day.
+    fn draw_days(&self, f: &mut Frame, area: Rect) {
+        let p = theme::get();
+        let total: u64 = self.history.iter().map(|r| r.size).sum();
+        let freed = vec![human(total).fg(p.mint).bold(), " freed so far".fg(p.muted)];
+        let days = &self.state.days;
+        let (Some(oldest), Some(last)) = (days.first(), days.last()) else { return };
+        let mut head = vec![human(self.disk.used).bold(), " used now".fg(p.muted)];
+        let span = last.day - oldest.day;
+        if span > 0 {
+            let (was, is) = (oldest.used, last.used);
+            let by = human(is.abs_diff(was));
+            head.push(if is >= was { format!("   +{by}").fg(p.gold) } else { format!("   -{by}").fg(p.mint) });
+            head.push(format!(" in {span} days").fg(p.muted));
+        }
+        put(f, row(area, 0), ends(head, freed, area.width as usize));
+        if span == 0 {
+            put(f, row(area, 2), "Scan again on another day to see how usage changes.".fg(p.muted));
+            return;
+        }
+        // One bar for each day; a day without a scan repeats the one before.
+        let (bottom, plot) = (row(area, area.height - 1), row(area, 2));
+        let height = (area.height - 3) as u64;
+        let step = (area.width as i64 / (span + 1)).clamp(1, 6);
+        let count = (i64::from(area.width) / step).min(span + 1);
+        let on = |day: i64| days.iter().rev().find(|d| d.day <= day).map_or(0, |d| d.used);
+        let used: Vec<u64> = (last.day - count + 1..=last.day).map(on).collect();
+        // From zero the changes would not show.
+        let (low, high) = (used.iter().min().copied().unwrap_or(0), used.iter().max().copied().unwrap_or(0));
+        let low = low.saturating_sub((high - low) / 2 + 1);
+        let body = (step - i64::from(step > 1)) as usize;
+        for y in 0..height {
+            let from = (height - 1 - y) * 8;
+            let mut line = String::new();
+            for u in &used {
+                let eighths = ((u - low) as f64 / (high - low) as f64 * (height * 8) as f64).round() as u64;
+                let block = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][eighths.saturating_sub(from).min(8) as usize];
+                line.extend(std::iter::repeat_n(block, body));
+                line.extend(std::iter::repeat_n(' ', step as usize - body));
+            }
+            put(f, Rect { y: plot.y + y as u16, ..plot }, line.fg(p.blue));
+        }
+        let (from, to) = (format!("{}d ago", count - 1), "last scan");
+        let gap = (count * step) as usize;
+        put(
+            f,
+            bottom,
+            format!("{from}{}", right(to, gap.saturating_sub(from.len() + 1).max(to.len() + 2))).fg(p.muted),
+        );
     }
 
     fn draw_confirm(&mut self, f: &mut Frame) {
+        let p = theme::get();
         let home = &self.config.home;
         let marked = self.list.marked();
         let (mut review, mut safe): (Vec<_>, Vec<_>) = marked.iter().copied().partition(|i| !i.safe);
         let by_size = |i: &&Item| std::cmp::Reverse(i.size);
         review.sort_by_key(by_size);
         safe.sort_by_key(by_size);
-        let area = popup(f.area(), 110, u16::MAX);
-        let width = (area.width as usize).saturating_sub(4);
+        let (count, total) = self.marked_size();
+        let wide = 100.min(f.area().width);
+        let width = (wide as usize).saturating_sub(6);
         let line = |i: &Item| {
             let path = match &i.action {
-                Action::Run { command, .. } => command.join(" "),
-                Action::Delete => short(home, &i.path),
+                Action::Run { command, .. } => vec![command.join(" ").into()],
+                Action::Delete => {
+                    path_spans(fit_path(&short(home, &i.path), width.saturating_sub(SIZE + 3)), i.kind == Kind::Build)
+                }
             };
-            format!(" {}  {}", right(&size_of(i), 6), fit_path(&path, width.saturating_sub(10)))
+            let mut line = vec!["  ".into()];
+            line.extend(path);
+            ends(line, vec![right(&size_of(i), SIZE).into()], width)
         };
         let mut lines = vec![];
         // What needs a look comes first.
-        if !review.is_empty() {
-            lines.push(Line::from(format!(" {} to look at", review.len())).bold().fg(REVIEW));
-            for i in &review {
-                lines.push(Line::from(line(i)));
-                lines.extend(
-                    i.warnings
-                        .iter()
-                        .map(|w| Line::from(format!("         ! {}", fit(w, width.saturating_sub(12), false))).red()),
-                );
+        for (items, title, color) in [(&review, "Look at these first", p.gold), (&safe, "Safe", p.mint)] {
+            if items.is_empty() {
+                continue;
             }
-            lines.push(Line::default());
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let size = items.iter().filter_map(|i| i.size).sum();
+            lines.push(ends(
+                vec![title.fg(color).bold(), format!("  {}", items.len()).fg(p.muted)],
+                vec![human(size).fg(color).bold()],
+                width,
+            ));
+            for i in items {
+                lines.push(line(i));
+                let warn = |w: &String| Line::from(format!("  ! {}", fit(w, width.saturating_sub(4), false)).fg(p.red));
+                lines.extend(i.warnings.iter().map(warn));
+            }
         }
-        if !safe.is_empty() {
-            lines.push(Line::from(format!(" {} safe to delete", safe.len())).bold().fg(SAFE));
-            lines.extend(safe.iter().map(|i| Line::from(line(i))));
-        }
-        let total: u64 = marked.iter().filter_map(|i| i.size).sum();
-        let mut foot = vec![Line::default()];
-        if marked.iter().any(|i| i.root) {
-            foot.push(Line::from(" Some are deleted through sudo.").dim());
-        }
-        foot.push(Line::from(vec![
-            format!(" Delete {}, {}. This cannot be undone.", marked.len(), human(total)).bold(),
-            "   y".bold().fg(Color::Red),
-            " delete  ".into(),
-            "n".bold().fg(ACCENT),
-            " cancel".into(),
-        ]));
-        let height = (lines.len() + foot.len() + 2).min(area.height as usize) as u16;
-        let area = popup(f.area(), 110, height);
-        f.render_widget(Clear, area);
-        let more = lines.len() > (height as usize).saturating_sub(foot.len() + 2);
-        let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(Color::Red);
-        block = block.title(" Delete ");
-        if more {
-            block = block.title_bottom(" j/k scroll ");
-        }
-        let [list, end] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(foot.len() as u16)]).areas(block.inner(area));
-        let last = lines.len().saturating_sub(list.height as usize);
+        let sudo = marked.iter().any(|i| i.root);
+        let height = (lines.len() + 7).min(f.area().height as usize) as u16;
+        let area = dialog(f, &self.targets, wide, height, p.red);
+        put(
+            f,
+            row(area, 0),
+            format!("Delete {count} {}, {}?", if count == 1 { "item" } else { "items" }, human(total)).bold(),
+        );
+        let note =
+            if sudo { "This cannot be undone. Some are deleted through sudo." } else { "This cannot be undone." };
+        put(f, row(area, 1), note.fg(p.muted));
+        let list = Rect { y: area.y + 3.min(area.height), height: area.height.saturating_sub(5), ..area };
+        let len = lines.len();
         let Mode::Confirm { scroll } = &mut self.mode else { return };
-        *scroll = (*scroll).min(last);
-        let scroll = *scroll as u16;
-        f.render_widget(block, area);
-        f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list);
-        f.render_widget(Paragraph::new(foot), end);
+        *scroll = (*scroll).min(len.saturating_sub(list.height as usize));
+        let scroll = *scroll;
+        f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), list);
+        scrollbar(f, Rect { width: list.width + 2, ..list }.intersection(f.area()), len, scroll);
+        if area.height > 2 {
+            let mut buttons = Buttons { room: row(area, area.height - 1), targets: &self.targets };
+            buttons.add_right(f, "y", &format!("Delete {}", human(total)), Look::Danger, KeyCode::Char('y'));
+            buttons.add(f, "n", "Cancel", Look::Plain, KeyCode::Char('n'));
+        }
     }
 
     fn draw_removing(&self, f: &mut Frame) {
+        let p = theme::get();
         let Mode::Removing(r) = &self.mode else { return };
-        let area = popup(f.area(), 80, 6);
-        let width = (area.width as usize).saturating_sub(4);
-        let stopping = r.cancel.load(std::sync::atomic::Ordering::Relaxed);
-        let lines = vec![
-            Line::from(format!(" {}", fit_path(&short(&self.config.home, &r.path), width))),
-            Line::from(format!(" {}", bar(r.done, r.total.max(1), width.saturating_sub(1)))).fg(ACCENT),
-            Line::from(format!(" {} / {} · {}/{}", human(r.done), human(r.total), r.at, r.count)).bold(),
-            Line::from(if stopping { " Stopping…" } else { " Esc stops" }).dim(),
+        let area = dialog(f, &self.targets, 80, 9, p.mint);
+        let width = area.width as usize;
+        let head = vec!["Deleting".bold(), format!("  {} of {}", r.at, r.count).fg(p.muted)];
+        let size = vec![human(r.done).fg(p.mint).bold(), format!(" of {}", human(r.total)).fg(p.muted)];
+        put(f, row(area, 0), ends(head, size, width));
+        put(f, row(area, 2), Line::from(gauge(r.done, r.total, width, p.mint).to_vec()));
+        put(f, row(area, 3), fit_path(&short(&self.config.home, &r.path), width).fg(p.muted));
+        if r.cancel.load(Relaxed) {
+            put(f, row(area, 6), "Stopping…".fg(p.muted));
+        } else {
+            let mut buttons = Buttons { room: row(area, 6), targets: &self.targets };
+            buttons.add(f, "Esc", "Stop", Look::Plain, KeyCode::Esc);
+        }
+    }
+
+    fn draw_help(&self, f: &mut Frame) {
+        let p = theme::get();
+        let groups: [(&str, Keys); 4] = [
+            (
+                "Move",
+                &[
+                    ("↑ ↓  j k", "one row"),
+                    ("g G", "first and last row"),
+                    ("[ ]", "previous and next group"),
+                    ("→ ←", "look inside, go back; fold a group"),
+                    ("1 2 3  Tab", "Clean, Disk, History"),
+                ],
+            ),
+            (
+                "Mark and delete",
+                &[
+                    ("space", "mark a row, or all that is safe in a group"),
+                    ("v", "begin a range; space marks it"),
+                    ("a", "mark all shown that is safe"),
+                    ("u", "unmark all"),
+                    ("d", "delete the marked, after one question"),
+                ],
+            ),
+            (
+                "Show",
+                &[
+                    ("/", "find by path or note"),
+                    ("s", "change the order"),
+                    ("o", "only what is untouched for 7, 30 or 90 days"),
+                    ("z", "also what is below 1M"),
+                    ("r", "measure again"),
+                    ("~", "home, in the Disk tab"),
+                    ("S", "sudo password, for folders of root"),
+                ],
+            ),
+            (
+                "Signs",
+                &[
+                    ("!", "look first, such as at unpushed git work"),
+                    ("+1.2G", "grown since the scan of an earlier day"),
+                ],
+            ),
         ];
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT);
-        f.render_widget(Clear, area);
-        f.render_widget(Paragraph::new(lines).block(block.title(" Deleting ")), area);
+        let column = |groups: &[(&str, Keys)], gap: bool| {
+            let mut lines = vec![];
+            for (n, (title, keys)) in groups.iter().enumerate() {
+                if gap && n > 0 {
+                    lines.push(Line::default());
+                }
+                lines.push(Line::from((*title).to_owned().fg(p.mint).bold()));
+                let key = |(k, what): &(&str, &'static str)| {
+                    Line::from(vec![left(k, 12).fg(p.blue).bold(), Span::from(*what)])
+                };
+                lines.extend(keys.iter().map(key));
+            }
+            lines
+        };
+        let hint = "Everything can be clicked. A double click opens; the wheel scrolls.";
+        let all = f.area();
+        let one = column(&groups, true);
+        // A low screen gets two columns, or no empty rows when it is narrow too.
+        let columns = match all.height as usize >= one.len() + 4 {
+            true => vec![one],
+            false if all.width >= 124 => vec![column(&groups[..2], true), column(&groups[2..], true)],
+            false => vec![column(&groups, false)],
+        };
+        let high = columns.iter().map(Vec::len).max().unwrap_or(0) as u16;
+        let width = if columns.len() == 2 { 124 } else { 76 };
+        let area = dialog(f, &self.targets, width, high + 4, p.mint);
+        let parts = Layout::horizontal(vec![Constraint::Fill(1); columns.len()]).split(area);
+        for (lines, part) in columns.into_iter().zip(parts.iter()) {
+            f.render_widget(Paragraph::new(lines), *part);
+        }
+        if area.height > high {
+            put(f, row(area, area.height - 1), hint.fg(p.muted));
+        }
+        // A click anywhere closes it, as any key does.
+        self.targets.add(f.area(), Hit::Key(KeyCode::Esc));
     }
 }
 
-/// Row on screen and index of what is shown, with the cursor kept away from the edges.
-fn window(len: usize, at: usize, height: u16) -> impl Iterator<Item = (u16, usize)> {
-    let height = height as usize;
-    let first = at.saturating_sub(height / 2).min(len.saturating_sub(height));
-    (first..len.min(first + height)).enumerate().map(|(y, n)| (y as u16, n))
-}
-
-fn draw_row(f: &mut Frame, area: Rect, line: Line, at: bool, ranged: bool) {
-    let style = if at {
-        Style::new().bg(Color::Indexed(238)).add_modifier(Modifier::BOLD)
-    } else if ranged {
-        Style::new().bg(Color::Indexed(236))
-    } else {
-        Style::new()
-    };
-    f.render_widget(Paragraph::new(line).style(style), area);
-}
-
-fn scrollbar(f: &mut Frame, area: Rect, len: usize, at: usize) {
-    let height = area.height as usize;
-    if len <= height || area.width == 0 || height == 0 {
-        return;
+/// Breaks a sentence between words.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("never empty");
+        if line.is_empty() {
+            *line = word.into();
+        } else if line.width() + 1 + word.width() <= width {
+            *line = format!("{line} {word}");
+        } else {
+            lines.push(word.into());
+        }
     }
-    let thumb = (height * height / len).max(1);
-    let top = at * (height - thumb) / (len - 1).max(1);
-    let area = Rect { x: area.right() - 1, y: area.y + top as u16, width: 1, height: thumb as u16 };
-    f.render_widget(Paragraph::new(vec![Line::from("▐"); thumb]).dim(), area);
-}
-
-fn draw_side(f: &mut Frame, area: Rect, lines: Vec<Line>) {
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(DIM);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
-}
-
-fn popup(area: Rect, width: u16, height: u16) -> Rect {
-    let (w, h) = (width.min(area.width.saturating_sub(2)), height.min(area.height.saturating_sub(2)));
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+    lines
 }
 
 fn about(kind: Kind) -> &'static str {
@@ -688,65 +1025,7 @@ fn about(kind: Kind) -> &'static str {
         Kind::Cache => "Folders that programs fill again when they need to.",
         Kind::System => "What package managers and services keep, freed by their own commands.",
         Kind::Stray => "Logs left in home, old downloads, and what lies in folders the configuration names.",
-        Kind::Extra => "[[path]] of the configuration.",
-        Kind::Picked => "Marked in the disk view.",
-    }
-}
-
-fn draw_help(f: &mut Frame) {
-    let keys = [
-        ("1 2 3 · Tab", "clean, disk and history view"),
-        ("j k ↑ ↓ g G", "move"),
-        ("[ ]", "previous and next group"),
-        ("→ Enter · ←", "in and out, fold a group"),
-        ("space", "mark; on a group, all that is safe"),
-        ("v", "begin a range, space ends it"),
-        ("a", "mark all shown that is safe"),
-        ("u", "unmark all"),
-        ("d", "delete the marked, after one question"),
-        ("/", "find by path or note"),
-        ("s", "change the order"),
-        ("o", "only what is untouched for 7, 30 or 90 days"),
-        ("z", "show what is below 1M"),
-        ("r", "measure again"),
-        ("S", "enter the sudo password to measure folders of root"),
-        ("~", "home, in the disk view"),
-        ("q", "quit"),
-    ];
-    let mut lines: Vec<Line> = keys
-        .iter()
-        .map(|(k, what)| Line::from(vec![format!(" {}", left(k, 14)).bold().fg(ACCENT), (*what).into()]))
-        .collect();
-    lines.push(Line::default());
-    lines.push(Line::from(vec![" ! ".bold().fg(Color::Red), "git work inside that would be lost".into()]));
-    lines.push(Line::from(vec![" +1.2G ".fg(Color::Red), "grown since the scan of an earlier day".into()]));
-    let area = popup(f.area(), 72, lines.len() as u16 + 2);
-    f.render_widget(Clear, area);
-    let block = Block::bordered().border_type(BorderType::Rounded).border_style(ACCENT);
-    f.render_widget(Paragraph::new(lines).block(block.title(" Help ")), area);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_is_cut_by_cells_not_letters() {
-        assert_eq!(fit("~/work/target", 8, true), "…/target");
-        assert_eq!(fit("日本語 名前", 6, false), "日本…");
-        assert_eq!(fit("abc", 0, true), "");
-        assert_eq!(fit_path("~/work/long/target", 12), "…/target");
-        assert_eq!(fit_path("~/work/target", 6), "…arget");
-        assert_eq!(bar(1, 2, 4), "██  ");
-        assert_eq!(bar(9, 2, 2), "██");
-    }
-
-    #[test]
-    fn the_window_holds_the_cursor() {
-        let shown = |len, at, h| window(len, at, h).map(|(_, n)| n).collect::<Vec<_>>();
-        assert_eq!(shown(3, 2, 10), [0, 1, 2]);
-        assert_eq!(shown(10, 9, 3), [7, 8, 9]);
-        assert_eq!(shown(10, 5, 3), [4, 5, 6]);
-        assert!(shown(0, 0, 3).is_empty());
+        Kind::Extra => "Paths that the configuration names.",
+        Kind::Picked => "Marked in the Disk tab.",
     }
 }

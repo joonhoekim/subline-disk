@@ -107,6 +107,18 @@ impl Explore {
         self.cursors.insert(self.at.clone(), to);
     }
 
+    pub fn select(&mut self, n: usize) {
+        self.cursors.insert(self.at.clone(), n);
+    }
+
+    /// Goes to a folder above, measuring it when it is outside of the tree.
+    pub fn go(&mut self, folder: &Path) {
+        match folder.strip_prefix(&self.base) {
+            Ok(at) => self.at = at.into(),
+            Err(_) => self.open(folder.into(), false),
+        }
+    }
+
     pub fn current(&self) -> Option<&Node> {
         self.children().get(self.cursor()).copied()
     }
