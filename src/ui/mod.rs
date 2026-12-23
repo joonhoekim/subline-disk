@@ -1,0 +1,749 @@
+//! The screen: candidates, the disk, and what earlier runs did.
+
+mod draw;
+mod explore;
+mod list;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::config::Config;
+use crate::held::Held;
+use crate::model::{Action, Item, Kind, short};
+use crate::remove::{self, Allowed};
+use crate::scan::{self, Msg};
+use crate::state::{Removed, State};
+use crate::{root, system};
+use explore::{Explore, Move};
+use list::{List, Row, Sort};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Clean,
+    Disk,
+    History,
+}
+
+enum Mode {
+    Normal,
+    /// Typing a filter.
+    Search,
+    Help,
+    Confirm {
+        scroll: usize,
+    },
+    Removing(Removing),
+}
+
+struct Removing {
+    rx: Receiver<Step>,
+    cancel: Arc<AtomicBool>,
+    total: u64,
+    done: u64,
+    count: usize,
+    at: usize,
+    path: PathBuf,
+}
+
+enum Step {
+    Start(PathBuf),
+    Freed(u64),
+    Removed(PathBuf, u64),
+    /// With what was freed before that.
+    Failed(PathBuf, String, u64),
+    End,
+}
+
+/// A path, what git says would be lost with it, and its inode.
+type Risks = (PathBuf, (Vec<String>, Option<(u64, u64)>));
+
+/// What needs the terminal for a password, and goes on afterwards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unlock {
+    ThenScan,
+    ThenRemove,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Disk {
+    pub total: u64,
+    pub used: u64,
+    /// Without the blocks reserved for root, so less than `total - used`.
+    pub free: u64,
+}
+
+impl Disk {
+    pub fn of(path: &std::path::Path) -> Self {
+        rustix::fs::statvfs(path)
+            .map(|s| Self {
+                total: s.f_blocks * s.f_frsize,
+                used: (s.f_blocks - s.f_bfree) * s.f_frsize,
+                free: s.f_bavail * s.f_frsize,
+            })
+            .unwrap_or_default()
+    }
+}
+
+pub struct App {
+    config: Config,
+    state: State,
+    tab: Tab,
+    mode: Mode,
+    list: List,
+    explore: Explore,
+    history: Vec<Removed>,
+    history_scroll: usize,
+    scan: Option<(Receiver<Msg>, Arc<AtomicBool>)>,
+    unlock: Option<Unlock>,
+    rescan_after: bool,
+    /// Marked by `d` itself: the mark goes when the answer is no.
+    asked: Option<PathBuf>,
+    /// Git warnings for picked paths, read in the background.
+    risks: (Sender<Risks>, Receiver<Risks>),
+    disk: Disk,
+    freed: u64,
+    errors: Vec<String>,
+    tick: usize,
+}
+
+impl App {
+    pub fn new(config: Config, look_at: Option<PathBuf>) -> Self {
+        let state = State::load(&config.home);
+        let mut app = Self {
+            disk: Disk::of(&config.home),
+            history: state.removed(),
+            state,
+            tab: Tab::Clean,
+            mode: Mode::Normal,
+            list: List::default(),
+            explore: Explore::default(),
+            history_scroll: 0,
+            scan: None,
+            unlock: None,
+            rescan_after: false,
+            asked: None,
+            risks: channel(),
+            freed: 0,
+            errors: vec![],
+            tick: 0,
+            config,
+        };
+        app.rescan();
+        if let Some(path) = look_at {
+            app.explore.open(path, false);
+            app.tab = Tab::Disk;
+        }
+        app
+    }
+
+    fn rescan(&mut self) {
+        if let Some((_, cancel)) = self.scan.take() {
+            cancel.store(true, Relaxed);
+        }
+        let before: HashMap<_, _> =
+            self.state.earlier().map(|d| d.sizes.clone().into_iter().collect()).unwrap_or_default();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let picked = |i: &Item| i.kind == Kind::Picked;
+        self.list.items.retain(picked);
+        let left: Vec<_> = self.list.items.iter().map(|i| i.path.clone()).collect();
+        self.list.marks.retain(|m| left.contains(m));
+        self.errors.clear();
+        self.disk = Disk::of(&self.config.home);
+        scan::start(self.config.clone(), before, tx, cancel.clone());
+        self.scan = Some((rx, cancel));
+    }
+
+    /// Returns the bytes freed.
+    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<u64> {
+        loop {
+            self.receive();
+            if let Some(then) = self.unlock.take() {
+                ratatui::restore();
+                println!("Paths owned by root need your password.");
+                let ok = root::unlock();
+                *terminal = ratatui::init();
+                terminal.clear()?;
+                match then {
+                    _ if !ok => self.errors.push("sudo did not accept".into()),
+                    Unlock::ThenScan => self.rescan(),
+                    Unlock::ThenRemove => {
+                        // Folders of root were not measured without the password.
+                        self.rescan_after = true;
+                        self.remove_marked();
+                    }
+                }
+            }
+            terminal.draw(|f| self.draw(f))?;
+            let busy = self.busy();
+            if !event::poll(Duration::from_millis(if busy { 80 } else { 500 }))? {
+                self.tick += 1;
+                continue;
+            }
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+                && self.key(key)
+            {
+                return Ok(self.freed);
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.scan.is_some() || self.explore.progress().is_some() || matches!(self.mode, Mode::Removing(_))
+    }
+
+    fn receive(&mut self) {
+        self.explore.receive();
+        while let Ok((path, (warnings, id))) = self.risks.1.try_recv() {
+            if let Some(i) = self.list.items.iter_mut().find(|i| i.path == path) {
+                i.warnings = warnings;
+                // Seen first by this side when it can, by root otherwise.
+                i.id = i.id.or(id);
+            }
+        }
+        let mut done = false;
+        while let Some(Ok(msg)) = self.scan.as_ref().map(|(rx, _)| rx.try_recv()) {
+            let place = |items: &mut Vec<Item>, item: Item| match items.iter_mut().find(|i| i.path == item.path) {
+                Some(i) => *i = item,
+                None => items.push(item),
+            };
+            match msg {
+                Msg::Found(item) | Msg::Measured(item) => place(&mut self.list.items, *item),
+                Msg::Dropped(path) => {
+                    self.list.items.retain(|i| i.path != path);
+                    self.list.marks.remove(&path);
+                }
+                Msg::Done => done = true,
+            }
+        }
+        if done {
+            self.scan = None;
+            self.errors.extend(root::trouble());
+            let sizes: BTreeMap<_, _> =
+                self.list.items.iter().filter_map(|i| Some((i.path.clone(), i.size?))).collect();
+            self.state.save_day(self.disk.used, sizes);
+        }
+        self.receive_removed();
+    }
+
+    fn receive_removed(&mut self) {
+        let Mode::Removing(r) = &mut self.mode else { return };
+        let mut end = false;
+        while let Ok(step) = r.rx.try_recv() {
+            match step {
+                Step::Start(path) => (r.path, r.at) = (path, r.at + 1),
+                Step::Freed(n) => r.done += n,
+                Step::Removed(path, size) => {
+                    self.freed += size;
+                    self.state.record(&path, size);
+                    self.explore.removed(&path);
+                    if self.list.get(&path).is_some_and(Item::deletes) {
+                        self.list.removed(&path, size);
+                    } else {
+                        self.list.items.retain(|i| i.path != path);
+                        self.list.marks.remove(&path);
+                    }
+                }
+                Step::Failed(path, why, size) => {
+                    if size > 0 {
+                        self.freed += size;
+                        self.state.record(&path, size);
+                        for i in self.list.items.iter_mut().filter(|i| i.path == path) {
+                            i.size = i.size.map(|s| s.saturating_sub(size));
+                        }
+                    }
+                    self.errors.push(format!("{}: {why}", short(&self.config.home, &path)));
+                }
+                Step::End => end = true,
+            }
+        }
+        if end {
+            self.mode = Mode::Normal;
+            self.history = self.state.removed();
+            self.disk = Disk::of(&self.config.home);
+            if std::mem::take(&mut self.rescan_after) {
+                let errors = std::mem::take(&mut self.errors);
+                self.rescan();
+                self.errors = errors;
+            }
+        }
+    }
+
+    /// Returns true to quit.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Stops a deletion first: quitting would hide how far it came.
+            if let Mode::Removing(r) = &self.mode {
+                r.cancel.store(true, Relaxed);
+                return false;
+            }
+            return true;
+        }
+        match &mut self.mode {
+            Mode::Help => self.mode = Mode::Normal,
+            Mode::Search => match key.code {
+                KeyCode::Enter => self.mode = Mode::Normal,
+                KeyCode::Esc => {
+                    self.list.query.clear();
+                    self.mode = Mode::Normal;
+                }
+                KeyCode::Backspace => {
+                    self.list.query.pop();
+                }
+                KeyCode::Char(c) => self.list.query.push(c),
+                _ => {}
+            },
+            Mode::Confirm { scroll } => match key.code {
+                KeyCode::Char('y') => {
+                    self.asked = None;
+                    self.remove_marked();
+                }
+                KeyCode::Char('n' | 'q') | KeyCode::Esc => {
+                    self.mode = Mode::Normal;
+                    if let Some(path) = self.asked.take() {
+                        self.list.marks.remove(&path);
+                        self.list.items.retain(|i| i.kind != Kind::Picked || i.path != path);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll += 10,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                _ => {}
+            },
+            Mode::Removing(r) => {
+                if key.code == KeyCode::Esc {
+                    r.cancel.store(true, Relaxed);
+                }
+            }
+            Mode::Normal => return self.normal_key(key.code),
+        }
+        false
+    }
+
+    fn normal_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('1') => self.tab = Tab::Clean,
+            KeyCode::Char('2') => self.open_disk(),
+            KeyCode::Char('3') => self.tab = Tab::History,
+            KeyCode::Tab => match self.tab {
+                Tab::Clean => self.open_disk(),
+                Tab::Disk => self.tab = Tab::History,
+                Tab::History => self.tab = Tab::Clean,
+            },
+            KeyCode::Char('S') if root::locked() => self.unlock = Some(Unlock::ThenScan),
+            KeyCode::Char('d') | KeyCode::Delete => self.ask(),
+            KeyCode::Char('u') => self.list.clear_marks(),
+            _ => match self.tab {
+                Tab::Clean => return self.clean_key(code),
+                Tab::Disk => self.disk_key(code),
+                Tab::History => self.history_scroll = scrolled(self.history_scroll, code),
+            },
+        }
+        false
+    }
+
+    fn ask(&mut self) {
+        self.errors.clear();
+        let had_marks = !self.list.marks.is_empty();
+        // With nothing marked, the row under the cursor is meant.
+        if self.list.marks.is_empty() {
+            match self.tab {
+                Tab::Clean => {
+                    if let Some(i) = self.list.current_item(&self.config.home).filter(|i| !i.in_use) {
+                        let path = i.path.clone();
+                        self.list.marks.insert(path);
+                    }
+                }
+                Tab::Disk => self.pick(),
+                Tab::History => {}
+            }
+        }
+        if !had_marks {
+            self.asked = self.list.marks.iter().next().cloned();
+        }
+        if !self.list.marked().is_empty() {
+            self.mode = Mode::Confirm { scroll: 0 };
+        }
+    }
+
+    fn open_disk(&mut self) {
+        self.tab = Tab::Disk;
+        if self.explore.tree.is_none() && self.explore.progress().is_none() {
+            // The root of a Mac is a sealed system volume; what fills it is in home.
+            let base = if cfg!(target_os = "macos") { self.config.home.clone() } else { "/".into() };
+            self.explore.open(base, false);
+        }
+    }
+
+    fn clean_key(&mut self, code: KeyCode) -> bool {
+        let home = self.config.home.clone();
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => self.list.move_by(&home, 1),
+            KeyCode::Up | KeyCode::Char('k') => self.list.move_by(&home, -1),
+            KeyCode::PageDown => self.list.move_by(&home, 15),
+            KeyCode::PageUp => self.list.move_by(&home, -15),
+            KeyCode::Home | KeyCode::Char('g') => self.list.move_by(&home, isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.list.move_by(&home, isize::MAX / 2),
+            KeyCode::Char(']') => self.list.jump(&home, true),
+            KeyCode::Char('[') => self.list.jump(&home, false),
+            KeyCode::Char(' ') => self.list.toggle(&home),
+            KeyCode::Char('a') => self.list.toggle_all_safe(&home),
+            KeyCode::Char('v') => {
+                let at = self.list.current(&home);
+                self.list.anchor = if self.list.anchor.is_some() { None } else { at };
+            }
+            KeyCode::Char('/') => self.mode = Mode::Search,
+            KeyCode::Char('s') => {
+                self.list.sort = match self.list.sort {
+                    Sort::Size => Sort::Oldest,
+                    Sort::Oldest => Sort::Grown,
+                    Sort::Grown => Sort::Name,
+                    Sort::Name => Sort::Size,
+                }
+            }
+            KeyCode::Char('o') => {
+                self.list.min_age = match self.list.min_age {
+                    0 => 7,
+                    7 => 30,
+                    30 => 90,
+                    _ => 0,
+                }
+            }
+            KeyCode::Char('z') => self.list.show_small = !self.list.show_small,
+            KeyCode::Char('r') if self.scan.is_none() => self.rescan(),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => match self.list.current(&home) {
+                Some(Row::Item(path)) if path.is_absolute() => {
+                    // A command item shows its folder, a file shows the folder it is in.
+                    let dir = if path.is_file() { path.parent().map(Into::into).unwrap_or(path) } else { path };
+                    self.explore.show(&dir);
+                    self.tab = Tab::Disk;
+                }
+                Some(Row::Group(k)) => self.list.fold(k),
+                Some(Row::Small(_)) => self.list.show_small = true,
+                _ => {}
+            },
+            KeyCode::Left | KeyCode::Char('h') => match self.list.current(&home) {
+                Some(Row::Group(k)) if self.list.is_folded(k) => {}
+                Some(Row::Group(k)) => self.list.fold(k),
+                Some(_) => self.list.jump(&home, false),
+                None => {}
+            },
+            KeyCode::Esc => self.step_back(),
+            _ => {}
+        }
+        false
+    }
+
+    /// Esc undoes one thing at a time and does not quit by surprise.
+    fn step_back(&mut self) {
+        if self.list.anchor.take().is_some() {
+            return;
+        }
+        if !self.errors.is_empty() {
+            self.errors.clear();
+        } else if !self.list.query.is_empty() {
+            self.list.query.clear();
+        } else {
+            self.list.min_age = 0;
+        }
+    }
+
+    fn disk_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => self.explore.move_by(1),
+            KeyCode::Up | KeyCode::Char('k') => self.explore.move_by(-1),
+            KeyCode::PageDown => self.explore.move_by(15),
+            KeyCode::PageUp => self.explore.move_by(-15),
+            KeyCode::Home | KeyCode::Char('g') => self.explore.move_by(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.explore.move_by(isize::MAX / 2),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => self.explore.enter(),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                if matches!(self.explore.up(), Move::Leave) {
+                    self.tab = Tab::Clean;
+                }
+            }
+            KeyCode::Char('s') => self.explore.by_age = !self.explore.by_age,
+            KeyCode::Char('~') => self.explore.open(self.config.home.clone(), false),
+            KeyCode::Char('r') => self.explore.open(self.explore.folder(), self.explore.from_list),
+            KeyCode::Char(' ') => {
+                self.pick();
+                self.explore.move_by(1);
+            }
+            KeyCode::Esc => {
+                if self.explore.progress().is_some() {
+                    self.explore.stop();
+                }
+                self.errors.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Marks what is under the cursor of the disk view, or takes the mark away.
+    fn pick(&mut self) {
+        let Some(path) = self.explore.current_path() else { return };
+        self.errors.clear();
+        if self.list.marks.remove(&path) {
+            self.list.items.retain(|i| i.kind != Kind::Picked || i.path != path);
+            return;
+        }
+        let known = self.list.get(&path);
+        // Something with a command of its own is freed by that.
+        let command = known.is_some_and(|i| !i.deletes());
+        let why = if command { None } else { remove::check(&path, &self.allowed()).err().map(|e| e.to_string()) };
+        let why = why.or_else(|| known.is_some_and(|i| i.in_use).then(|| "a running process uses it".into()));
+        if let Some(why) = why {
+            self.errors.push(format!("{}: {why}", short(&self.config.home, &path)));
+            return;
+        }
+        if known.is_none() {
+            let Some(node) = self.explore.current() else { return };
+            self.list.items.push(scan::pick(path.clone(), node.size, node.files, node.changed));
+            let (tx, p) = (self.risks.0.clone(), path.clone());
+            std::thread::spawn(move || tx.send((p.clone(), scan::risks(&p))));
+        }
+        self.list.marks.insert(path);
+    }
+
+    fn allowed(&self) -> Allowed {
+        Allowed { home: self.config.home.clone(), roots: self.config.projects.clone(), keep: self.config.keep.clone() }
+    }
+
+    fn remove_marked(&mut self) {
+        let mut items: Vec<Item> = self.list.marked().into_iter().cloned().collect();
+        if items.iter().any(|i| i.root) && !root::ready() {
+            self.unlock = Some(Unlock::ThenRemove);
+            return;
+        }
+        // Commands last: the nix garbage collector then frees what deleted links held.
+        items.sort_by_key(|i| (!i.deletes(), i.path == std::path::Path::new("/nix/store")));
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.mode = Mode::Removing(Removing {
+            rx,
+            cancel: cancel.clone(),
+            total: items.iter().filter_map(|i| i.size).sum(),
+            done: 0,
+            count: items.len(),
+            at: 0,
+            path: PathBuf::new(),
+        });
+        let allowed = self.allowed();
+        std::thread::spawn(move || {
+            for item in items {
+                if cancel.load(Relaxed) {
+                    break;
+                }
+                let _ = tx.send(Step::Start(item.path.clone()));
+                let _ = tx.send(match remove_one(&item, &allowed, &tx, &cancel) {
+                    (Ok(()), size) => Step::Removed(item.path, size),
+                    (Err(e), size) => Step::Failed(item.path, format!("{e:#}"), size),
+                });
+            }
+            let _ = tx.send(Step::End);
+        });
+    }
+}
+
+fn scrolled(at: usize, code: KeyCode) -> usize {
+    match code {
+        KeyCode::Down | KeyCode::Char('j') => at + 1,
+        KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+        KeyCode::PageDown => at + 15,
+        KeyCode::PageUp => at.saturating_sub(15),
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        _ => at,
+    }
+}
+
+/// Frees one item. The bytes count also when it fails halfway.
+fn remove_one(item: &Item, allowed: &Allowed, tx: &Sender<Step>, cancel: &AtomicBool) -> (Result<()>, u64) {
+    let sum = std::sync::atomic::AtomicU64::new(0);
+    let freed = |n: u64| {
+        sum.fetch_add(n, Relaxed);
+        let _ = tx.send(Step::Freed(n));
+    };
+    let done = free(item, allowed, &freed, cancel);
+    (done, sum.into_inner())
+}
+
+fn free(item: &Item, allowed: &Allowed, freed: &dyn Fn(u64), cancel: &AtomicBool) -> Result<()> {
+    if let Action::Run { command, root } = &item.action {
+        let before = system::usage(item);
+        run(command, *root)?;
+        // Some programs decide by themselves to do nothing, and say it worked.
+        if let (Some(before), Some(after)) = (before, system::usage(item)) {
+            if after >= before && item.size.is_some_and(|s| s > 0) {
+                anyhow::bail!(format!("{} freed nothing", command.join(" ")));
+            }
+            freed(before.saturating_sub(after));
+        }
+        return Ok(());
+    }
+    if item.root {
+        return root::remove(item, allowed, freed, cancel);
+    }
+    let mut held = Held::now();
+    if root::open() {
+        held.join(root::held());
+    }
+    let done = remove::remove(&item.path, item.id, allowed, &held, freed, cancel);
+    // Files of root in an own folder, such as those a container wrote.
+    let denied = done.as_ref().is_err_and(|e| {
+        let kinds = e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).map(std::io::Error::kind);
+        kinds.into_iter().any(|k| k == std::io::ErrorKind::PermissionDenied)
+    });
+    if denied && root::ready() { root::remove(item, allowed, freed, cancel) } else { done }
+}
+
+fn run(command: &[String], root: bool) -> Result<()> {
+    let sudo = ["sudo".to_owned(), "-n".to_owned()];
+    let all: Vec<&String> = if root { sudo.iter().chain(command).collect() } else { command.iter().collect() };
+    let out = std::process::Command::new(all[0])
+        .args(&all[1..])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let last = text.lines().last().unwrap_or_default().to_owned();
+        anyhow::bail!(format!("{} failed: {last}", command.join(" ")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::fs;
+    use std::path::Path;
+
+    fn app(home: &Path) -> App {
+        let mut app = App::new(Config::parse(home, "").unwrap(), None);
+        while app.scan.is_some() {
+            app.receive();
+        }
+        app
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            app.key(code.into());
+        }
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn finish(app: &mut App) {
+        while matches!(app.mode, Mode::Removing(_)) {
+            app.receive();
+        }
+    }
+
+    fn home() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["code/a/target", "code/a/src", ".cache/uv"] {
+            fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        fs::write(t.path().join("code/a/Cargo.toml"), "x").unwrap();
+        fs::write(t.path().join("code/a/src/main.rs"), vec![1; 2 << 20]).unwrap();
+        fs::write(t.path().join("code/a/target/out"), vec![1; 4 << 20]).unwrap();
+        fs::write(t.path().join(".cache/uv/f"), vec![1; 3 << 20]).unwrap();
+        t
+    }
+
+    #[test]
+    fn deletes_the_marked_and_nothing_else() {
+        let t = home();
+        let mut app = app(t.path());
+        press(&mut app, "ad");
+        let text = screen(&mut app, 110, 30);
+        assert!(text.contains("~/code/a/target") && text.contains("cannot be undone"), "{text}");
+        // Enter opens the dialog in other programs: it must not delete here.
+        press(&mut app, "\n");
+        assert!(matches!(app.mode, Mode::Confirm { .. }) && t.path().join("code/a/target").exists());
+        press(&mut app, "y");
+        finish(&mut app);
+        assert!(!t.path().join("code/a/target").exists() && !t.path().join(".cache/uv").exists());
+        assert!(t.path().join("code/a/src/main.rs").exists());
+        assert!(app.errors.is_empty(), "{:?}", app.errors);
+        assert!((7 << 20..8 << 20).contains(&app.freed), "{}", app.freed);
+        assert_eq!(app.history.len(), 2);
+    }
+
+    #[test]
+    fn cancelling_deletes_nothing_and_quitting_needs_q() {
+        let t = home();
+        let mut app = app(t.path());
+        press(&mut app, "adn\x1b\x1b\x1b");
+        assert!(matches!(app.mode, Mode::Normal) && t.path().join("code/a/target").exists());
+        assert!(app.key(KeyCode::Char('q').into()));
+    }
+
+    #[test]
+    fn a_path_picked_in_the_disk_view_joins_the_marks() {
+        let t = home();
+        let mut app = app(t.path());
+        app.explore.open(t.path().join("code/a"), false);
+        while app.explore.progress().is_some() {
+            app.receive();
+        }
+        app.tab = Tab::Disk;
+        // Largest first: target, src.
+        press(&mut app, "j ");
+        assert_eq!(app.list.marked()[0].kind, Kind::Picked);
+        press(&mut app, "dy");
+        finish(&mut app);
+        assert!(!t.path().join("code/a/src").exists() && t.path().join("code/a/target").exists());
+    }
+
+    #[test]
+    fn every_screen_draws_at_any_size() {
+        let t = home();
+        let mut app = app(t.path());
+        app.explore.open(t.path().into(), false);
+        while app.explore.progress().is_some() {
+            app.receive();
+        }
+        for (w, h) in [(200, 60), (120, 30), (80, 24), (40, 10), (12, 4), (1, 1)] {
+            for keys in ["1", "2", "3", "1?", "1ad", "1/zz\n", "\x1b"] {
+                press(&mut app, keys);
+                screen(&mut app, w, h);
+                app.mode = Mode::Normal;
+            }
+        }
+    }
+
+    #[test]
+    fn no_takes_back_the_mark_that_d_made() {
+        let t = home();
+        let mut app = app(t.path());
+        press(&mut app, "jdn");
+        assert!(app.list.marks.is_empty());
+        press(&mut app, " dn");
+        assert_eq!(app.list.marks.len(), 1, "a mark of the user stays");
+    }
+}

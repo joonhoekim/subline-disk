@@ -1,0 +1,24 @@
+[package]
+name = "subline-disk"
+version = "0.2.0"
+edition = "2024"
+description = "Shows what fills a disk and deletes what you choose"
+repository = "https://github.com/joonhoekim/subline-disk"
+publish = false
+
+[[bin]]
+name = "sld"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+ratatui = "0.30.2"
+rayon = "1.12.0"
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
