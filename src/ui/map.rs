@@ -12,6 +12,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::paint::{Buttons, Hit, Look, ends, fit, fit_path, put, row, scrollbar};
+use super::pane::WIDE;
 use super::{App, theme};
 use crate::model::{Kind, days_since, human, short};
 use crate::scan;
@@ -232,7 +233,7 @@ impl App {
     pub fn draw_map(&mut self, f: &mut Frame, area: Rect) {
         let folder = self.explore.folder();
         // On a wide screen the details take a pane of their own; elsewhere the map needs the room.
-        let (area, side) = if area.width >= 110 { Self::split(f, area) } else { (area, None) };
+        let (area, side) = if area.width >= WIDE { self.split(f, area) } else { (area, None) };
         self.draw_crumbs(f, row(area, 0), &folder);
         let below = if side.is_none() && area.height >= 12 { 2 } else { 1 };
         let map = Rect { y: area.y + 1.min(area.height), height: area.height.saturating_sub(1 + below), ..area };
@@ -293,7 +294,7 @@ impl App {
         scrollbar(f, map, height.into(), first.into());
 
         // The legend, or what the mouse is on: small tiles have no room for a name.
-        let hovered = self.mouse.and_then(|at| self.targets.at(at)).and_then(|(_, hit)| match hit {
+        let hovered = self.hovered().and_then(|(_, hit)| match hit {
             Hit::Tile(path) => tiles.iter().find(|t| t.path == path && t.is != Is::Small),
             _ => None,
         });

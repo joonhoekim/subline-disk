@@ -56,9 +56,12 @@ inside. What can be deleted stands out by colour, or, after `s`, what nobody tou
 rectangle beside, `Enter` and `Backspace` go into a folder and out. Where the screen is too small for the names, the map
 is higher than the screen and scrolls; `+` makes it larger still. `m` changes to a list.
 
-Everything on the screen can be clicked: a box or a right click marks, a double click looks inside, the wheel scrolls. With the
-keyboard, `space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, and `?` shows all keys. To select
-text with the mouse, hold `Shift` in most terminals.
+Everything on the screen can be clicked: a box or a right click marks, a double click looks inside, the wheel scrolls.
+With the keyboard, `space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, and `?` shows all keys. To
+select text with the mouse, hold `Shift` in most terminals.
+
+The pane with details is as wide as you drag its border, and `p` hides it. Clean and Disk each keep their own width. A
+double click on the border gives the usual width again.
 
 The colours are made from those of the terminal, so that a light theme works as well as a dark one.
 

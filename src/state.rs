@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::model::now;
@@ -27,18 +28,41 @@ pub struct Removed {
     pub path: PathBuf,
 }
 
+/// The pane with details of one tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pane {
+    /// In columns; none when nobody dragged it.
+    pub width: Option<u16>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Panes {
+    pub clean: Pane,
+    pub disk: Pane,
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     dir: PathBuf,
     /// Oldest first, one for each day with a scan.
     pub days: Vec<Day>,
+    pub panes: Panes,
+}
+
+/// What cannot be read counts as nothing.
+fn read<T: Default + DeserializeOwned>(file: &Path) -> T {
+    fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 impl State {
     pub fn load(home: &Path) -> Self {
         let dir = home.join(".local/state/subline-disk");
-        let days = fs::read(dir.join("sizes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        Self { dir, days: days.unwrap_or_default() }
+        let days = read(&dir.join("sizes.json"));
+        let panes = read(&dir.join("panes.json"));
+        Self { dir, days, panes }
     }
 
     /// The last scan of an earlier day.
@@ -52,13 +76,21 @@ impl State {
         self.days.push(Day { day, used, sizes });
         let extra = self.days.len().saturating_sub(DAYS);
         self.days.drain(..extra);
+        self.write("sizes.json", &self.days);
+    }
+
+    pub fn save_panes(&self) {
+        self.write("panes.json", &self.panes);
+    }
+
+    fn write(&self, name: &str, what: &impl Serialize) {
         let _ = fs::create_dir_all(&self.dir);
-        // A half-written file would lose all days.
-        let (new, file) = (self.dir.join("sizes.json.new"), self.dir.join("sizes.json"));
-        if let Ok(text) = serde_json::to_vec(&self.days)
+        // A half-written file would lose everything in it.
+        let new = self.dir.join(format!("{name}.new"));
+        if let Ok(text) = serde_json::to_vec(what)
             && fs::write(&new, text).is_ok()
         {
-            let _ = fs::rename(new, file);
+            let _ = fs::rename(new, self.dir.join(name));
         }
     }
 

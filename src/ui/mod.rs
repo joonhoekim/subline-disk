@@ -5,8 +5,10 @@ mod explore;
 mod list;
 mod map;
 mod paint;
+mod pane;
 mod theme;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use ratatui::crossterm::event::{
     MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 
 use crate::config::Config;
 use crate::held::Held;
@@ -34,6 +36,7 @@ use explore::{Explore, Move};
 use list::{List, Row, Sort};
 use map::{Tile, To};
 use paint::{Hit, Targets, View};
+use pane::{Drag, Place};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -148,6 +151,8 @@ pub struct App {
     clicked: Option<(Instant, Hit)>,
     /// The map as it was drawn last.
     tiles: Vec<Tile>,
+    place: Cell<Option<Place>>,
+    drag: Option<Drag>,
 }
 
 impl App {
@@ -173,6 +178,8 @@ impl App {
             view: View::default(),
             disk_view: View::default(),
             tiles: vec![],
+            place: Cell::new(None),
+            drag: None,
             targets: Targets::default(),
             mouse: None,
             clicked: None,
@@ -343,7 +350,11 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollDown => self.wheel(3),
             MouseEventKind::ScrollUp => self.wheel(-3),
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_to(m.column),
+            // Without a button: the release was not told.
+            MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Moved => self.release(),
             MouseEventKind::Down(MouseButton::Left) => {
+                self.release();
                 if let Some((_, hit)) = self.targets.at(at) {
                     return self.click(hit);
                 }
@@ -364,6 +375,11 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    /// What the mouse is on, unless it drags something.
+    fn hovered(&self) -> Option<(Rect, Hit)> {
+        self.mouse.filter(|_| self.drag.is_none()).and_then(|at| self.targets.at(at))
     }
 
     fn wheel(&mut self, by: isize) {
@@ -422,6 +438,7 @@ impl App {
                 self.clicked = Some((Instant::now(), hit));
             }
             Hit::Folder(path) => self.explore.go(&path),
+            Hit::Grip => self.grab(twice(&Hit::Grip)),
             Hit::Nothing => {}
         }
         false
@@ -502,6 +519,7 @@ impl App {
             KeyCode::Char('S') if root::locked() => self.unlock = Some(Unlock::ThenScan),
             KeyCode::Char('d') | KeyCode::Delete => self.ask(),
             KeyCode::Char('u') => self.list.clear_marks(),
+            KeyCode::Char('p') => self.toggle_pane(),
             _ => match self.tab {
                 Tab::Clean => return self.clean_key(code),
                 Tab::Disk => self.disk_key(code),
@@ -942,6 +960,68 @@ mod tests {
         assert!(!t.path().join("code/a/target").exists() && t.path().join(".cache/uv").exists());
     }
 
+    fn mouse(app: &mut App, kind: MouseEventKind, x: u16) {
+        app.mouse(MouseEvent { kind, column: x, row: 20, modifiers: KeyModifiers::NONE });
+        screen(app, 150, 36);
+    }
+
+    #[test]
+    fn the_border_of_the_pane_is_dragged_and_its_width_kept() {
+        let left = MouseButton::Left;
+        let (down, drag, up) = (MouseEventKind::Down(left), MouseEventKind::Drag(left), MouseEventKind::Up(left));
+        let border = |app: &App| app.targets.all().into_iter().find(|(_, h)| *h == Hit::Grip).unwrap().0.x;
+        let t = home();
+        let mut app = app(t.path());
+        screen(&mut app, 150, 36);
+        assert_eq!(border(&app), 100);
+        // The second column of the border does as well, and nothing jumps.
+        mouse(&mut app, down, 101);
+        mouse(&mut app, drag, 91);
+        assert_eq!(border(&app), 90);
+        // The list keeps its room.
+        mouse(&mut app, drag, 3);
+        assert_eq!(border(&app), 50);
+        mouse(&mut app, drag, 81);
+        mouse(&mut app, up, 81);
+        mouse(&mut app, MouseEventKind::Moved, 120);
+        assert_eq!((border(&app), State::load(t.path()).panes.clean.width), (80, Some(70)));
+        assert_eq!(app.state.panes.disk, Default::default());
+
+        // At the edge it hides, and comes back as wide as it was.
+        mouse(&mut app, down, 80);
+        mouse(&mut app, drag, 145);
+        mouse(&mut app, up, 145);
+        assert_eq!((border(&app), State::load(t.path()).panes.clean.hidden), (149, true));
+        mouse(&mut app, down, 149);
+        mouse(&mut app, up, 149);
+        assert_eq!(border(&app), 80);
+        press(&mut app, "p");
+        screen(&mut app, 150, 36);
+        assert_eq!(border(&app), 149);
+        press(&mut app, "p");
+        screen(&mut app, 150, 36);
+
+        // Twice gives the usual width again.
+        for kind in [down, up, down, up] {
+            mouse(&mut app, kind, 80);
+        }
+        assert_eq!((border(&app), State::load(t.path()).panes.clean), (100, Default::default()));
+    }
+
+    #[test]
+    fn a_pane_below_only_hides() {
+        let t = home();
+        let mut app = app(t.path());
+        assert!(screen(&mut app, 90, 36).contains("Hide"));
+        press(&mut app, "p");
+        let text = screen(&mut app, 90, 36);
+        assert!(!text.contains("Hide") && text.contains("Details"));
+        // Too low for a pane: the key does nothing that could not be seen.
+        screen(&mut app, 90, 15);
+        press(&mut app, "p");
+        assert!(app.state.panes.clean.hidden);
+    }
+
     #[test]
     fn a_click_while_typing_is_not_typed() {
         let t = home();
@@ -961,7 +1041,7 @@ mod tests {
             app.receive();
         }
         for (w, h) in [(200, 60), (120, 30), (80, 24), (40, 10), (12, 4), (1, 1)] {
-            for keys in ["1", "2", "2+", "2m", "2m", "3", "1?", "1ad", "1/zz\n", "\x1b"] {
+            for keys in ["1", "2", "2+", "2m", "2m", "3", "1?", "1ad", "1/zz\n", "\x1b", "1p", "2p", "2m", "2m"] {
                 press(&mut app, keys);
                 screen(&mut app, w, h);
                 app.mode = Mode::Normal;

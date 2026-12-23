@@ -25,6 +25,8 @@ pub enum Hit {
     /// A part of the map, from the folder on screen.
     Tile(PathBuf),
     Folder(PathBuf),
+    /// The border of the pane, to drag; a double click gives it the usual width.
+    Grip,
     /// Nothing, and what is below cannot be reached.
     Nothing,
 }

@@ -117,6 +117,7 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let p = theme::get();
         self.targets.clear();
+        self.place.set(None);
         fill(f, f.area(), p.base);
         let notes = (self.errors.len() as u16).min(4);
         let [head, disk, body, errors, foot] = Layout::vertical([
@@ -156,12 +157,12 @@ impl App {
     /// Shows what a click would reach.
     fn draw_hover(&self, f: &mut Frame) {
         let p = theme::get();
-        let Some((area, hit)) = self.mouse.and_then(|at| self.targets.at(at)) else { return };
+        let Some((area, hit)) = self.hovered() else { return };
         let area = area.intersection(f.area());
         for at in area.positions() {
             let cell = &mut f.buffer_mut()[at];
             match hit {
-                Hit::Nothing => {}
+                Hit::Nothing | Hit::Grip => {}
                 Hit::Row(_) | Hit::Mark(_) if cell.bg == p.selected => {}
                 Hit::Row(_) | Hit::Mark(_) => _ = cell.set_bg(p.hover),
                 // Only the name: what is inside keeps its colours.
@@ -257,6 +258,9 @@ impl App {
         }
         buttons.add_right(f, "q", "Quit", Look::Plain, key('q'));
         buttons.add_right(f, "?", "Keys", Look::Plain, key('?'));
+        if self.pane_hidden() {
+            buttons.add_right(f, "p", "Details", Look::Plain, key('p'));
+        }
         if root::locked() {
             buttons.add_right(f, "S", "Use sudo", Look::On, key('S'));
         }
@@ -283,27 +287,10 @@ impl App {
         }
     }
 
-    /// Splits off a pane for details: at the right on a wide screen, below on a tall one.
-    pub fn split(f: &mut Frame, area: Rect) -> (Rect, Option<Rect>) {
-        let p = theme::get();
-        let (area, side) = if area.width >= 110 {
-            let width = (area.width / 3).clamp(40, 60);
-            let [a, b] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(width)]).areas(area);
-            (a, b)
-        } else if area.height >= 20 {
-            let [a, b] = Layout::vertical([Constraint::Fill(1), Constraint::Length(8)]).areas(area);
-            (a, b)
-        } else {
-            return (area, None);
-        };
-        fill(f, side, p.side);
-        (area, Some(inset(side, 2, 1)))
-    }
-
     fn draw_clean(&self, f: &mut Frame, area: Rect) {
         let p = theme::get();
         let home = &self.config.home;
-        let (area, side) = Self::split(f, area);
+        let (area, side) = self.split(f, area);
         let rows = self.list.rows(home);
         let (_, at) = self.list.cursor(&rows);
         let width = area.width as usize;
@@ -585,7 +572,7 @@ impl App {
             return self.draw_map(f, area);
         }
         let folder = self.explore.folder();
-        let (area, side) = Self::split(f, area);
+        let (area, side) = self.split(f, area);
         let width = area.width as usize;
         self.draw_crumbs(f, row(area, 0), &folder);
         let area = Rect { y: area.y + 2.min(area.height), height: area.height.saturating_sub(2), ..area };
@@ -954,7 +941,7 @@ impl App {
                     ("[ ]", "previous and next group"),
                     ("→ ←", "look inside, go back; fold a group"),
                     ("1 2 3  Tab", "Clean, Disk, History"),
-                    ("Enter ⌫", "on the map: into a folder and out; arrows go to what is beside"),
+                    ("Enter ⌫", "into a folder on the map, and out"),
                 ],
             ),
             (
@@ -973,6 +960,7 @@ impl App {
                     ("/", "find by path or note"),
                     ("m", "the Disk tab as a map or as a list"),
                     ("+ -", "a larger map, that scrolls, with more names; a smaller one"),
+                    ("p", "hide or show the details; drag their border"),
                     ("s", "change the order, or the colours of the map"),
                     ("o", "only what is untouched for 7, 30 or 90 days"),
                     ("z", "also what is below 1M"),
@@ -1003,7 +991,7 @@ impl App {
             }
             lines
         };
-        let hint = "Everything can be clicked. A double click opens, a right click marks; the wheel scrolls.";
+        let hint = "Everything can be clicked. A double click opens, a right click marks.";
         let all = f.area();
         let one = column(&groups, true);
         // A low screen gets two columns, or no empty rows when it is narrow too.
