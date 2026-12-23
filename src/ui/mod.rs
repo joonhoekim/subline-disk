@@ -3,6 +3,7 @@
 mod draw;
 mod explore;
 mod list;
+mod map;
 mod paint;
 mod theme;
 
@@ -31,6 +32,7 @@ use crate::state::{Removed, State};
 use crate::{root, system};
 use explore::{Explore, Move};
 use list::{List, Row, Sort};
+use map::{Tile, To};
 use paint::{Hit, Targets, View};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,8 +144,10 @@ pub struct App {
     disk_view: View,
     targets: Targets,
     mouse: Option<Position>,
-    /// The row of the last click, for the second one of a double click.
-    clicked: Option<(Instant, usize)>,
+    /// The last click on a row or a tile, for the second one of a double click.
+    clicked: Option<(Instant, Hit)>,
+    /// The map as it was drawn last.
+    tiles: Vec<Tile>,
 }
 
 impl App {
@@ -168,6 +172,7 @@ impl App {
             tick: 0,
             view: View::default(),
             disk_view: View::default(),
+            tiles: vec![],
             targets: Targets::default(),
             mouse: None,
             clicked: None,
@@ -343,6 +348,19 @@ impl App {
                     return self.click(hit);
                 }
             }
+            // Marks, wherever on it the click is.
+            MouseEventKind::Down(MouseButton::Right) if matches!(self.mode, Mode::Normal) => {
+                match self.targets.at(at) {
+                    Some((_, Hit::Row(n))) => return self.click(Hit::Mark(n)),
+                    Some((_, Hit::Tile(path))) => {
+                        self.clicked = None;
+                        self.click(Hit::Tile(path));
+                        self.clicked = None;
+                        self.pick();
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
         false
@@ -366,6 +384,7 @@ impl App {
             self.mode = Mode::Normal;
         }
         let last = self.clicked.take();
+        let twice = |hit: &Hit| last.as_ref().is_some_and(|(when, h)| h == hit && when.elapsed() < DOUBLE_CLICK);
         match hit {
             Hit::Key(code) => return self.key(code.into()),
             Hit::Row(n) => {
@@ -376,10 +395,10 @@ impl App {
                 };
                 if let Some(k) = group {
                     self.list.fold(k);
-                } else if last.is_some_and(|(when, row)| row == n && when.elapsed() < DOUBLE_CLICK) {
+                } else if twice(&Hit::Row(n)) {
                     return self.key(KeyCode::Enter.into());
                 } else {
-                    self.clicked = Some((Instant::now(), n));
+                    self.clicked = Some((Instant::now(), Hit::Row(n)));
                 }
             }
             Hit::Mark(n) => {
@@ -392,6 +411,15 @@ impl App {
                     Tab::Disk => self.pick(),
                     Tab::History => {}
                 }
+            }
+            Hit::Tile(path) => {
+                let hit = Hit::Tile(path.clone());
+                self.explore.select_path(&path);
+                self.disk_view.hold();
+                if twice(&hit) {
+                    return self.key(KeyCode::Enter.into());
+                }
+                self.clicked = Some((Instant::now(), hit));
             }
             Hit::Folder(path) => self.explore.go(&path),
             Hit::Nothing => {}
@@ -589,8 +617,43 @@ impl App {
         }
     }
 
+    /// The keys that do something else on the map than in the list. Returns false for the others.
+    fn map_key(&mut self, code: KeyCode) -> bool {
+        let to = match code {
+            KeyCode::Left | KeyCode::Char('h') => To::Left,
+            KeyCode::Right | KeyCode::Char('l') => To::Right,
+            KeyCode::Up | KeyCode::Char('k') => To::Up,
+            KeyCode::Down | KeyCode::Char('j') => To::Down,
+            KeyCode::PageDown | KeyCode::PageUp => {
+                self.disk_view.wheel(if code == KeyCode::PageDown { 12 } else { -12 });
+                return true;
+            }
+            KeyCode::Char(' ') => {
+                self.pick();
+                return true;
+            }
+            KeyCode::Char('+' | '=') => {
+                self.explore.zoom = (self.explore.zoom + 1).min(map::ZOOMS.len() - 1);
+                return true;
+            }
+            KeyCode::Char('-') => {
+                self.explore.zoom = self.explore.zoom.saturating_sub(1);
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(path) = map::next(&self.tiles, &self.explore.current_rel().unwrap_or_default(), to) {
+            self.explore.select_path(&path);
+        }
+        true
+    }
+
     fn disk_key(&mut self, code: KeyCode) {
+        if !self.explore.as_list && self.explore.here().is_some() && self.map_key(code) {
+            return;
+        }
         match code {
+            KeyCode::Char('m') => self.explore.as_list = !self.explore.as_list,
             KeyCode::Down | KeyCode::Char('j') => self.explore.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.explore.move_by(-1),
             KeyCode::PageDown => self.explore.move_by(15),
@@ -603,7 +666,7 @@ impl App {
                     self.tab = Tab::Clean;
                 }
             }
-            KeyCode::Char('s') => self.explore.by_age = !self.explore.by_age,
+            KeyCode::Char('s') => self.explore.toggle_age(),
             KeyCode::Char('~') => self.explore.open(self.config.home.clone(), false),
             KeyCode::Char('r') => self.explore.open(self.explore.folder(), self.explore.from_list),
             KeyCode::Char(' ') => {
@@ -842,7 +905,7 @@ mod tests {
         }
         app.tab = Tab::Disk;
         // Largest first: target, src.
-        press(&mut app, "j ");
+        press(&mut app, "mj ");
         assert_eq!(app.list.marked()[0].kind, Kind::Picked);
         press(&mut app, "dy");
         finish(&mut app);
@@ -898,7 +961,7 @@ mod tests {
             app.receive();
         }
         for (w, h) in [(200, 60), (120, 30), (80, 24), (40, 10), (12, 4), (1, 1)] {
-            for keys in ["1", "2", "3", "1?", "1ad", "1/zz\n", "\x1b"] {
+            for keys in ["1", "2", "2+", "2m", "2m", "3", "1?", "1ad", "1/zz\n", "\x1b"] {
                 press(&mut app, keys);
                 screen(&mut app, w, h);
                 app.mode = Mode::Normal;
@@ -914,5 +977,70 @@ mod tests {
         assert!(app.list.marks.is_empty());
         press(&mut app, " dn");
         assert_eq!(app.list.marks.len(), 1, "a mark of the user stays");
+    }
+
+    fn on_the_map(path: &Path) -> App {
+        let mut app = app(path);
+        app.explore.open(path.into(), false);
+        while app.explore.progress().is_some() {
+            app.receive();
+        }
+        app.tab = Tab::Disk;
+        screen(&mut app, 120, 40);
+        app
+    }
+
+    #[test]
+    fn the_map_is_walked_by_arrows_and_folders() {
+        let t = home();
+        let mut app = on_the_map(t.path());
+        assert_eq!(app.explore.current_rel(), Some("code".into()));
+        press(&mut app, "j");
+        assert_eq!(app.explore.current_rel(), Some(".cache".into()));
+        press(&mut app, "k\n");
+        assert_eq!((app.explore.folder(), app.explore.current_rel()), (t.path().join("code"), Some("a".into())));
+        app.key(KeyCode::Backspace.into());
+        assert_eq!((app.explore.folder(), app.explore.current_rel()), (t.path().into(), Some("code".into())));
+        // The colours change, and the selection stays in both orders.
+        press(&mut app, "js");
+        assert_eq!(app.explore.current_rel(), Some(".cache".into()));
+    }
+
+    #[test]
+    fn a_click_reaches_what_is_deep_inside_and_a_right_click_marks_it() {
+        let t = home();
+        let mut app = on_the_map(t.path());
+        let target = PathBuf::from("code/a/target");
+        click_on(&mut app, |h| *h == Hit::Tile(target.clone()));
+        assert_eq!(app.explore.current_path(), Some(t.path().join(&target)));
+        let hit = app.targets.all().into_iter().rfind(|(_, h)| *h == Hit::Tile(target.clone())).unwrap().0;
+        let kind = MouseEventKind::Down(MouseButton::Right);
+        app.mouse(MouseEvent { kind, column: hit.x, row: hit.y, modifiers: KeyModifiers::NONE });
+        assert!(app.list.marks.contains(&t.path().join(&target)));
+        press(&mut app, "dy");
+        finish(&mut app);
+        assert!(!t.path().join(&target).exists() && t.path().join("code/a/src/main.rs").exists());
+        screen(&mut app, 120, 40);
+        assert_eq!(app.explore.current_rel(), Some("code".into()));
+    }
+
+    #[test]
+    fn a_low_screen_scrolls_the_map_and_a_click_does_not_move_it() {
+        let t = home();
+        let mut app = on_the_map(t.path());
+        screen(&mut app, 60, 14);
+        let below = |app: &App| app.tiles.iter().map(|t| t.area.bottom()).max().unwrap() > 14;
+        assert!(below(&app));
+        app.wheel(9);
+        let before = screen(&mut app, 60, 14);
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        let first_words = |s: &str| s.lines().map(|l| l.split_whitespace().last().map(str::to_owned)).nth(5);
+        assert_eq!(first_words(&before), first_words(&screen(&mut app, 60, 14)));
+        assert!(app.explore.current_rel().is_some_and(|p| p.iter().count() > 1));
     }
 }

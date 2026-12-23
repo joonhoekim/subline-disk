@@ -22,7 +22,7 @@ Subline desktop nor subline-terminal is needed.
 ```
 
 - **Clean** lists candidates. *safe* means that nothing is lost for good; *review* means look first.
-- **Disk** measures everything and lets you walk through it, largest first. Any folder can be marked there too.
+- **Disk** measures everything and shows it as a map to walk through. Any folder can be marked there too.
 - **History** shows what was deleted and how usage changed from day to day.
 
 Without a configuration it searches home for build outputs and caches. Nothing is deleted before you mark it and
@@ -51,7 +51,12 @@ sld PATH             # look at what fills PATH
 sld --list [--json]  # print the candidates; deletes nothing
 ```
 
-Everything on the screen can be clicked: a box marks, a double click looks inside, the wheel scrolls. With the
+The *Disk* tab shows a folder as a map: every folder is a rectangle as large as its share, with its contents drawn
+inside. What can be deleted stands out by colour, or, after `s`, what nobody touched for long. The arrows go to the
+rectangle beside, `Enter` and `Backspace` go into a folder and out. Where the screen is too small for the names, the map
+is higher than the screen and scrolls; `+` makes it larger still. `m` changes to a list.
+
+Everything on the screen can be clicked: a box or a right click marks, a double click looks inside, the wheel scrolls. With the
 keyboard, `space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, and `?` shows all keys. To select
 text with the mouse, hold `Shift` in most terminals.
 

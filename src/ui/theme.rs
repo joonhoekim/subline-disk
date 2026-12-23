@@ -46,6 +46,30 @@ const PLAIN: Theme = Theme {
     ink: Color::Black,
 };
 
+impl Theme {
+    /// False when the terminal did not tell its colours: then there are only the accents themselves.
+    pub fn has_shades(&self) -> bool {
+        matches!(self.base, Color::Rgb(..))
+    }
+
+    /// The background with some of an accent in it.
+    pub fn tint(&self, accent: Color, percent: u16) -> Color {
+        mixed(self.base, accent, percent)
+    }
+
+    pub fn shade(&self, percent: u16) -> Color {
+        if self.has_shades() { self.tint(self.text, percent) } else { self.base }
+    }
+}
+
+/// `from` with some of `to` in it, or just `to` when they are not known as amounts of light.
+pub fn mixed(from: Color, to: Color, percent: u16) -> Color {
+    match (from, to) {
+        (Color::Rgb(a, b, c), Color::Rgb(x, y, z)) => color(mix([a, b, c], [x, y, z], percent.min(100))),
+        _ => to,
+    }
+}
+
 thread_local! {
     static THEME: Cell<Theme> = const { Cell::new(PLAIN) };
 }

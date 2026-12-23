@@ -33,6 +33,12 @@ pub struct Explore {
     /// Going up from `base` returns to the list.
     pub from_list: bool,
     pub by_age: bool,
+    /// Rows instead of the map.
+    pub as_list: bool,
+    /// How much higher than needed the map is, as an index of `map::ZOOMS`.
+    pub zoom: usize,
+    /// Selected on the map further inside than the first level, from the folder on screen.
+    deep: Option<PathBuf>,
 }
 
 pub enum Move {
@@ -50,12 +56,20 @@ impl Explore {
             let walked = walk::walk(&path, &p, &c, &|denied| root::trees(denied, &c));
             let _ = tx.send(walked.map(|w| w.node));
         });
-        *self =
-            Self { base, from_list, by_age: self.by_age, job: Some(Job { rx, progress, cancel }), ..Self::default() };
+        *self = Self {
+            base,
+            from_list,
+            by_age: self.by_age,
+            as_list: self.as_list,
+            zoom: self.zoom,
+            job: Some(Job { rx, progress, cancel }),
+            ..Self::default()
+        };
     }
 
     /// Goes to `path` in the tree at hand, or measures it alone.
     pub fn show(&mut self, path: &Path) {
+        self.deep = None;
         let inside = path.strip_prefix(&self.base).ok().map(Path::to_path_buf);
         match inside.filter(|p| self.tree.as_ref().is_some_and(|t| t.at(p).is_some_and(|n| n.is == Is::Dir))) {
             Some(at) => (self.at, self.from_list) = (at, true),
@@ -104,15 +118,35 @@ impl Explore {
     pub fn move_by(&mut self, by: isize) {
         let last = self.here().map_or(0, |n| n.children.len()).saturating_sub(1) as isize;
         let to = (self.cursor() as isize).saturating_add(by).clamp(0, last) as usize;
+        self.deep = None;
         self.cursors.insert(self.at.clone(), to);
     }
 
     pub fn select(&mut self, n: usize) {
+        self.deep = None;
         self.cursors.insert(self.at.clone(), n);
+    }
+
+    /// Selects something at any depth, from the folder on screen.
+    pub fn select_path(&mut self, path: &Path) {
+        let Some(top) = path.iter().next() else { return };
+        let Some(n) = self.children().iter().position(|c| c.is != Is::Small && top == c.name.as_str()) else { return };
+        self.select(n);
+        self.deep = (path.iter().count() > 1).then(|| path.into());
+    }
+
+    /// Changes the order, or on the map the colours, where the selection stays.
+    pub fn toggle_age(&mut self) {
+        let selected = self.current_rel().filter(|_| !self.as_list);
+        self.by_age = !self.by_age;
+        if let Some(path) = selected {
+            self.select_path(&path);
+        }
     }
 
     /// Goes to a folder above, measuring it when it is outside of the tree.
     pub fn go(&mut self, folder: &Path) {
+        self.deep = None;
         match folder.strip_prefix(&self.base) {
             Ok(at) => self.at = at.into(),
             Err(_) => self.open(folder.into(), false),
@@ -120,26 +154,43 @@ impl Explore {
     }
 
     pub fn current(&self) -> Option<&Node> {
-        self.children().get(self.cursor()).copied()
+        match &self.deep {
+            Some(deep) => self.here()?.at(deep),
+            None => self.children().get(self.cursor()).copied(),
+        }
+    }
+
+    /// What is selected, from the folder on screen, unless it stands for many small files.
+    pub fn current_rel(&self) -> Option<PathBuf> {
+        let node = self.current().filter(|n| n.is != Is::Small)?;
+        Some(self.deep.clone().unwrap_or_else(|| PathBuf::from(&node.name)))
     }
 
     /// The path under the cursor, unless it stands for many small files.
     pub fn current_path(&self) -> Option<PathBuf> {
-        let node = self.current().filter(|n| n.is != Is::Small)?;
-        Some(self.folder().join(&node.name))
+        Some(self.folder().join(self.current_rel()?))
     }
 
     pub fn enter(&mut self) {
-        let Some((is, name)) = self.current().map(|n| (n.is, n.name.clone())) else { return };
+        let (Some(is), Some(path)) = (self.current().map(|n| n.is), self.current_rel()) else { return };
+        let deep = self.deep.take();
         match is {
-            Is::Dir => self.at.push(name),
-            Is::Mount => self.open(self.folder().join(name), false),
+            Is::Dir => self.at.push(path),
+            Is::Mount => self.open(self.folder().join(path), false),
+            // A file further inside opens the folder that holds it.
+            _ if deep.is_some() => {
+                self.at.push(path.parent().unwrap_or(Path::new("")));
+                self.select_path(Path::new(path.file_name().unwrap_or_default()));
+            }
             _ => {}
         }
     }
 
     pub fn up(&mut self) -> Move {
+        let left = self.at.file_name().map(PathBuf::from);
+        self.deep = None;
         if self.at.pop() {
+            self.select_path(&left.unwrap_or_default());
             return Move::Stay;
         }
         if self.from_list {
@@ -158,6 +209,9 @@ impl Explore {
                 return;
             }
             tree.remove(rel);
+            if self.current().is_none() {
+                self.deep = None;
+            }
             while !self.at.as_os_str().is_empty() && self.here().is_none() {
                 self.at.pop();
             }

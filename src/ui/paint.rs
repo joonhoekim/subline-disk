@@ -1,6 +1,7 @@
 //! What the views are drawn with: text that fits, bars, buttons, and lists that scroll.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
@@ -21,6 +22,8 @@ pub enum Hit {
     /// A row of the list or the disk view, and its box to mark.
     Row(usize),
     Mark(usize),
+    /// A part of the map, from the folder on screen.
+    Tile(PathBuf),
     Folder(PathBuf),
     /// Nothing, and what is below cannot be reached.
     Nothing,
@@ -55,6 +58,7 @@ pub struct View {
     first: Cell<usize>,
     /// The folder and the cursor that were drawn last.
     drawn: RefCell<Option<(PathBuf, usize)>>,
+    still: Cell<bool>,
 }
 
 impl View {
@@ -62,16 +66,29 @@ impl View {
         self.first.set(self.first.get().saturating_add_signed(by));
     }
 
+    /// Does not follow the next move of the cursor: what was clicked is on screen, and has to stay under the mouse.
+    pub fn hold(&self) {
+        self.still.set(true);
+    }
+
     pub fn first(&self, folder: &Path, len: usize, at: usize, height: u16) -> usize {
-        let height = height as usize;
+        self.first_of(folder, len, at..at + 1, height)
+    }
+
+    /// The same for something that is many rows high; when it does not fit, its beginning counts.
+    pub fn first_of(&self, folder: &Path, len: usize, rows: Range<usize>, height: u16) -> usize {
+        let (height, at) = (height as usize, rows.start);
         let now = Some((folder.to_path_buf(), at));
         let mut first = self.first.get();
         if *self.drawn.borrow() != now {
             // A few rows stay visible around the cursor.
             let margin = 2.min(height.saturating_sub(1) / 2);
-            first = first.max((at + margin + 1).saturating_sub(height)).min(at.saturating_sub(margin));
+            if !self.still.get() {
+                first = first.max((rows.end + margin).saturating_sub(height)).min(at.saturating_sub(margin));
+            }
             self.drawn.replace(now);
         }
+        self.still.set(false);
         first = first.min(len.saturating_sub(height));
         self.first.set(first);
         first

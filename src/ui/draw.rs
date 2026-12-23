@@ -164,6 +164,8 @@ impl App {
                 Hit::Nothing => {}
                 Hit::Row(_) | Hit::Mark(_) if cell.bg == p.selected => {}
                 Hit::Row(_) | Hit::Mark(_) => _ = cell.set_bg(p.hover),
+                // Only the name: what is inside keeps its colours.
+                Hit::Tile(_) if at.y > area.y || cell.bg == p.text => {}
                 _ if cell.bg == p.red || cell.bg == p.mint => {}
                 _ => _ = cell.set_bg(p.rule),
             }
@@ -270,8 +272,8 @@ impl App {
             }
             Tab::Disk => {
                 buttons.add(f, "space", "Mark", Look::Plain, key(' '));
-                buttons.add(f, "→", "Open", Look::Plain, KeyCode::Right);
-                buttons.add(f, "←", "Up", Look::Plain, KeyCode::Left);
+                buttons.add(f, "Enter", "Open", Look::Plain, KeyCode::Enter);
+                buttons.add(f, "⌫", "Up", Look::Plain, KeyCode::Backspace);
                 buttons.add(f, "~", "Home", Look::Plain, key('~'));
             }
             Tab::History => {}
@@ -282,7 +284,7 @@ impl App {
     }
 
     /// Splits off a pane for details: at the right on a wide screen, below on a tall one.
-    fn split(f: &mut Frame, area: Rect) -> (Rect, Option<Rect>) {
+    pub fn split(f: &mut Frame, area: Rect) -> (Rect, Option<Rect>) {
         let p = theme::get();
         let (area, side) = if area.width >= 110 {
             let width = (area.width / 3).clamp(40, 60);
@@ -495,7 +497,7 @@ impl App {
         v
     }
 
-    fn details(&self, i: &Item, area: Rect) -> Vec<Line<'static>> {
+    pub fn details(&self, i: &Item, area: Rect) -> Vec<Line<'static>> {
         let p = theme::get();
         let (width, tall) = (area.width as usize, area.height > 10);
         let mut v = self.title(&i.path, width);
@@ -513,7 +515,9 @@ impl App {
         if tall {
             v.push(Line::default());
         }
-        v.extend(fact_text("What", &i.note, width));
+        if !i.note.is_empty() {
+            v.extend(fact_text("What", &i.note, width));
+        }
         let within = if i.files > 0 { format!(" in {}", files(i.files)) } else { String::new() };
         v.push(fact("Size", vec![size_of(i).bold(), within.fg(p.muted)]));
         if i.changed > 0 {
@@ -577,6 +581,9 @@ impl App {
             buttons.add(f, "r", "Measure", Look::Plain, KeyCode::Char('r'));
             return;
         };
+        if !self.explore.as_list {
+            return self.draw_map(f, area);
+        }
         let folder = self.explore.folder();
         let (area, side) = Self::split(f, area);
         let width = area.width as usize;
@@ -611,14 +618,30 @@ impl App {
     }
 
     /// The path of the folder on screen, each part of which can be clicked.
-    fn draw_crumbs(&self, f: &mut Frame, area: Rect, folder: &Path) {
+    pub fn draw_crumbs(&self, f: &mut Frame, area: Rect, folder: &Path) {
         let p = theme::get();
         let mut buttons = Buttons { room: area, targets: &self.targets };
-        let sort = if self.explore.by_age { "Oldest first" } else { "Largest first" };
+        let (list, by_age) = (self.explore.as_list, self.explore.by_age);
+        let sort = match (list, by_age) {
+            (true, true) => "Oldest first",
+            (true, false) => "Largest first",
+            (false, true) => "Colour: age",
+            (false, false) => "Colour: deletable",
+        };
         let look = if self.explore.by_age { Look::On } else { Look::Plain };
         if area.width >= 60 {
             buttons.add_right(f, "r", "Rescan", Look::Plain, KeyCode::Char('r'));
             buttons.add_right(f, "s", sort, look, KeyCode::Char('s'));
+        }
+        if area.width >= 80 && !list {
+            let look = if self.explore.zoom > 0 { Look::On } else { Look::Plain };
+            buttons.add_right(f, "+", "Larger", look, KeyCode::Char('+'));
+            if self.explore.zoom > 0 {
+                buttons.add_right(f, "-", "Smaller", Look::Plain, KeyCode::Char('-'));
+            }
+        }
+        if area.width >= 30 {
+            buttons.add_right(f, "m", if list { "Map" } else { "List" }, Look::Plain, KeyCode::Char('m'));
         }
         let room = Rect { x: buttons.room.x + 1, width: buttons.room.width.saturating_sub(1), ..area };
         let mut parts: Vec<(String, PathBuf)> = vec![];
@@ -700,7 +723,7 @@ impl App {
         ends(line, end, width)
     }
 
-    fn node_details(&self, node: &Node, path: &Path, area: Rect) -> Vec<Line<'static>> {
+    pub fn node_details(&self, node: &Node, path: &Path, area: Rect) -> Vec<Line<'static>> {
         let p = theme::get();
         let (width, tall) = (area.width as usize, area.height > 10);
         let mut v = if node.is == Is::Small {
@@ -931,6 +954,7 @@ impl App {
                     ("[ ]", "previous and next group"),
                     ("→ ←", "look inside, go back; fold a group"),
                     ("1 2 3  Tab", "Clean, Disk, History"),
+                    ("Enter ⌫", "on the map: into a folder and out; arrows go to what is beside"),
                 ],
             ),
             (
@@ -947,7 +971,9 @@ impl App {
                 "Show",
                 &[
                     ("/", "find by path or note"),
-                    ("s", "change the order"),
+                    ("m", "the Disk tab as a map or as a list"),
+                    ("+ -", "a larger map, that scrolls, with more names; a smaller one"),
+                    ("s", "change the order, or the colours of the map"),
                     ("o", "only what is untouched for 7, 30 or 90 days"),
                     ("z", "also what is below 1M"),
                     ("r", "measure again"),
@@ -977,7 +1003,7 @@ impl App {
             }
             lines
         };
-        let hint = "Everything can be clicked. A double click opens; the wheel scrolls.";
+        let hint = "Everything can be clicked. A double click opens, a right click marks; the wheel scrolls.";
         let all = f.area();
         let one = column(&groups, true);
         // A low screen gets two columns, or no empty rows when it is narrow too.
