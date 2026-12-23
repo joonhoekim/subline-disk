@@ -11,7 +11,8 @@ use crate::walk::{self, Progress};
 use crate::{remove, root};
 
 const JOURNAL_KEEP: u64 = 200 << 20;
-const DOCKER: &str = "docker:build-cache";
+const UNNEEDED: &str = "apt:unneeded-packages";
+const SNAPS: &str = "/var/lib/snapd/snaps";
 const PROFILES: &str = "/nix/var/nix/profiles";
 
 pub fn installed(program: &str) -> bool {
@@ -19,12 +20,15 @@ pub fn installed(program: &str) -> bool {
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out =
+        Command::new(program).args(args).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn command(path: &str, root: bool, args: &[&str], safe: bool, note: &str) -> Item {
     let mut item = Item::new(path.into(), Kind::System, safe, note, "");
+    // Root needs no sudo, which small systems do not have.
+    let root = root && !rustix::process::geteuid().is_root();
     item.action = Action::Run { command: args.iter().map(|a| a.to_string()).collect(), root };
     item.root = root;
     item
@@ -53,13 +57,30 @@ pub fn find(home: &Path) -> Vec<Item> {
         item.floor = JOURNAL_KEEP;
         found.push(item);
     }
-    if installed("docker")
-        && let Some(size) = docker_cache().filter(|s| *s > 0)
-    {
-        let note = "docker build cache";
-        let mut item = command(DOCKER, false, &["docker", "builder", "prune", "-af"], true, note);
-        item.size = Some(size);
-        found.push(item);
+    if installed("apt-get") && installed("dpkg-query") {
+        let packages = unneeded();
+        if !packages.is_empty() {
+            let note = "packages installed only for others that are gone, such as old kernels";
+            let mut item = command(UNNEEDED, true, &["apt-get", "autoremove", "-y"], false, note);
+            item.size = Some(packages.iter().map(|p| p.1).sum());
+            item.top = packages.into_iter().take(12).collect();
+            found.push(item);
+        }
+    }
+    if installed("snap") {
+        for (name, revision) in output("snap", &["list", "--all"]).map(|t| disabled_snaps(&t)).unwrap_or_default() {
+            let path = format!("{SNAPS}/{name}_{revision}.snap");
+            let args = ["snap", "remove", &name, &format!("--revision={revision}")];
+            found.push(command(&path, true, &args, false, "earlier revision of a snap; no way back to it"));
+        }
+    }
+    // Where docker is another name of podman, both would show the same.
+    let podman = |p: &str| output(p, &["--version"]).is_some_and(|v| v.contains("podman"));
+    if installed("docker") && !podman("docker") {
+        found.extend(containers("docker"));
+    }
+    if installed("podman") {
+        found.extend(containers("podman"));
     }
     if installed("nix-store") {
         nix(home, &mut found);
@@ -67,15 +88,81 @@ pub fn find(home: &Path) -> Vec<Item> {
     found
 }
 
-fn docker_cache() -> Option<u64> {
-    let text = output("docker", &["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"])?;
-    text.lines().find_map(|l| l.strip_prefix("Build Cache\t").and_then(parse_size))
+/// What a container engine can free, as `docker system df` names it.
+const ENGINE: &[(&str, &str, &[&str], bool, &str)] = &[
+    ("Build Cache", "build-cache", &["builder", "prune", "-af"], true, "build cache"),
+    (
+        "Images",
+        "images",
+        &["image", "prune", "-af"],
+        false,
+        "images that no container uses; pulled ones can be pulled again, your own only be built again",
+    ),
+    (
+        "Containers",
+        "containers",
+        &["container", "prune", "-f"],
+        false,
+        "stopped containers, with the files that were changed in them",
+    ),
+];
+
+fn containers(program: &str) -> Vec<Item> {
+    let sizes = reclaimable(program);
+    let found = ENGINE.iter().filter_map(|(what, id, args, safe, note)| {
+        let size = sizes.iter().find(|(w, s)| w == what && *s > 0)?.1;
+        let args = [&[program], *args].concat();
+        let mut item = command(&format!("{program}:{id}"), false, &args, *safe, note);
+        item.size = Some(size);
+        Some(item)
+    });
+    found.collect()
+}
+
+fn reclaimable(program: &str) -> Vec<(String, u64)> {
+    let text = output(program, &["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"]).unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('\t')).filter_map(|(w, s)| Some((w.to_owned(), parse_size(s)?))).collect()
+}
+
+/// Packages that `apt-get autoremove` would remove and their installed bytes, the largest first.
+fn unneeded() -> Vec<(String, u64)> {
+    let plan = output("apt-get", &["-s", "autoremove"]).unwrap_or_default();
+    let names: Vec<&str> = removals(&plan);
+    if names.is_empty() {
+        return vec![];
+    }
+    let args = [&["-W", "-f", "${Package} ${Installed-Size}\n"], &names[..]].concat();
+    let sizes = output("dpkg-query", &args).unwrap_or_default();
+    let line = |l: &str| l.split_once(' ').and_then(|(n, kib)| Some((n.to_owned(), kib.parse::<u64>().ok()? << 10)));
+    let mut v: Vec<_> = sizes.lines().filter_map(line).collect();
+    v.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    v
+}
+
+fn removals(plan: &str) -> Vec<&str> {
+    plan.lines().filter_map(|l| l.strip_prefix("Remv ")?.split(' ').next()).collect()
+}
+
+/// Name and revision of the snaps that stay only to go back to them.
+fn disabled_snaps(list: &str) -> Vec<(String, String)> {
+    let row = |l: &str| {
+        let c: Vec<&str> = l.split_whitespace().collect();
+        let off = c.last()?.split(',').any(|n| n == "disabled");
+        (off && c.len() >= 5).then(|| (c[0].to_owned(), c[2].to_owned()))
+    };
+    list.lines().skip(1).filter_map(row).collect()
 }
 
 /// Bytes that the target of a command takes now. `None` when its space comes back only later.
 pub fn usage(item: &Item) -> Option<u64> {
-    if item.path == Path::new(DOCKER) {
-        docker_cache()
+    let engine = item.path.to_str().and_then(|p| p.split_once(':')).filter(|(p, _)| ["docker", "podman"].contains(p));
+    if let Some((program, id)) = engine {
+        let what = ENGINE.iter().find(|e| e.1 == id)?.0;
+        reclaimable(program).into_iter().find(|(w, _)| w == what).map(|(_, size)| size)
+    } else if item.path == Path::new(UNNEEDED) {
+        Some(unneeded().iter().map(|p| p.1).sum())
+    } else if item.path.starts_with(SNAPS) && !item.path.exists() {
+        Some(0)
     } else if item.path == Path::new("/nix/store") {
         let s = rustix::fs::statvfs(&item.path).ok()?;
         Some((s.f_blocks - s.f_bfree) * s.f_frsize)
@@ -189,6 +276,22 @@ fn development_root(link: &Path, name: &str, home: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_of_package_managers() {
+        let plan =
+            "The following packages will be REMOVED:\n  jq libjq1\nRemv jq [1.7.1-6+deb13u4]\nRemv libjq1 [1.7.1] []\n";
+        assert_eq!(removals(plan), ["jq", "libjq1"]);
+        let snaps = "\
+Name     Version    Rev    Tracking         Publisher    Notes
+core22   20240111   1122   latest/stable    canonical**  base,disabled
+core22   20240408   1380   latest/stable    canonical**  base
+firefox  124.0      4033   latest/stable/…  mozilla**    disabled
+hello    2.10       42     latest/stable    canonical**  -
+";
+        let old = [("core22", "1122"), ("firefox", "4033")];
+        assert_eq!(disabled_snaps(snaps), old.map(|(n, r)| (n.to_owned(), r.to_owned())));
+    }
 
     #[test]
     fn docker_sizes() {

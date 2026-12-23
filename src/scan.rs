@@ -11,129 +11,13 @@ use std::sync::mpsc::Sender;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, expand};
 use crate::glob::{blocked, children, fits, glob, reaches_into};
 use crate::held::Held;
 use crate::model::{Item, Kind, days_since};
+use crate::rules::{self, Place, RULES};
 use crate::walk::{self, Is, Node, Progress};
-use crate::{git, remove, root, rules, system};
-
-/// A folder of ~/.cache with these names holds large downloads, not what a program computes again.
-const MODELS: &[&str] = &["huggingface", "torch", "whisper", "lm-studio", "modelscope"];
-
-/// Folders of ~/.cache and ~/Library/Caches that only hold what their program gets or computes again.
-/// Others may hold more: rclone keeps files it has not uploaded yet, JetBrains the local history of the sources.
-const REFILLED: &[&str] = &[
-    "BraveSoftware",
-    "CocoaPods",
-    "Cypress",
-    "Firefox",
-    "Google",
-    "Homebrew",
-    "Microsoft Edge",
-    "Mozilla",
-    "Yarn",
-    "bazel",
-    "bazelisk",
-    "ccache",
-    "chromium",
-    "clangd",
-    "composer",
-    "deno",
-    "electron",
-    "electron-builder",
-    "fontconfig",
-    "go-build",
-    "golangci-lint",
-    "google-chrome",
-    "gopls",
-    "gstreamer-1.0",
-    "helm",
-    "matplotlib",
-    "mesa_shader_cache",
-    "mesa_shader_cache_db",
-    "microsoft-edge",
-    "mozilla",
-    "ms-playwright",
-    "nix",
-    "node",
-    "node-gyp",
-    "nvidia",
-    "org.swift.swiftpm",
-    "pip",
-    "pnpm",
-    "pre-commit",
-    "puppeteer",
-    "pypoetry",
-    "qtshadercache-aarch64-little_endian-lp64",
-    "qtshadercache-x86_64-little_endian-lp64",
-    "radv_builtin_shaders",
-    "ruff",
-    "sccache",
-    "spotify",
-    "staticcheck",
-    "starship",
-    "thumbnails",
-    "trivy",
-    "typescript",
-    "uv",
-    "vivaldi",
-    "yarn",
-    "zig",
-];
-
-struct Cache {
-    pattern: &'static str,
-    note: &'static str,
-    restore: &'static str,
-    safe: bool,
-    keep_newest: usize,
-}
-
-const fn cache(pattern: &'static str, note: &'static str, restore: &'static str) -> Cache {
-    Cache { pattern, note, restore, safe: true, keep_newest: 0 }
-}
-
-const CACHES: &[Cache] = &[
-    cache("~/.cache/*", "program cache", ""),
-    cache("~/Library/Caches/*", "program cache", ""),
-    Cache { safe: false, ..cache("~/.var/app/*/cache", "Flatpak app cache", "") },
-    cache("~/.config/*/Cache", "web cache of an app", ""),
-    cache("~/.config/*/Code Cache", "web cache of an app", ""),
-    cache("~/.config/Code/CachedData", "VS Code cache", ""),
-    cache("~/.config/Code/CachedExtensionVSIXs", "VS Code extension packages", ""),
-    cache("~/.cargo/registry/src", "unpacked crate sources", "cargo build"),
-    cache("~/.cargo/registry/cache", "downloaded crates", "cargo build"),
-    cache("~/.cargo/git/checkouts", "git dependencies", "cargo build"),
-    cache("~/.npm/_cacache", "npm cache", "npm install"),
-    cache("~/.bun/install/cache", "bun cache", "bun install"),
-    cache("~/.local/share/pnpm/store", "pnpm store", "pnpm install"),
-    cache("~/Library/pnpm/store", "pnpm store", "pnpm install"),
-    cache("~/go/pkg/mod", "Go modules", "go mod download"),
-    cache("~/.gradle/caches", "Gradle caches", "gradle build"),
-    Cache {
-        safe: false,
-        ..cache("~/.m2/repository", "Maven repository; what you installed yourself is only here", "mvn package")
-    },
-    cache("~/.nuget/packages", "NuGet packages", "dotnet restore"),
-    cache("~/.pub-cache/hosted", "Dart packages", "dart pub get"),
-    cache("~/Library/Developer/Xcode/DerivedData", "Xcode builds", "xcodebuild"),
-    Cache { pattern: "~/.local/share/Trash", note: "trash", restore: "", safe: false, keep_newest: 0 },
-    Cache {
-        pattern: "~/.local/share/claude/versions/*",
-        note: "earlier version, left by its updater",
-        restore: "",
-        safe: false,
-        keep_newest: 1,
-    },
-    Cache {
-        pattern: "~/.ollama/models",
-        note: "downloaded models; slow to get again",
-        restore: "ollama pull",
-        safe: false,
-        keep_newest: 0,
-    },
-];
+use crate::{git, remove, root, system};
 
 pub enum Msg {
     Found(Box<Item>),
@@ -148,7 +32,7 @@ pub fn start(config: Config, before: HashMap<PathBuf, u64>, tx: Sender<Msg>, can
     std::thread::spawn(move || {
         let held = Held::now();
         let seen = std::sync::Mutex::new(HashSet::new());
-        let sources: [fn(&Config) -> Vec<Item>; 5] = [configured, builds, caches, strays, system];
+        let sources: [fn(&Config) -> Vec<Item>; 6] = [configured, builds, caches, installed, strays, system];
         rayon::scope(|scope| {
             for source in sources {
                 let (tx, held, seen, config, before, cancel) = (tx.clone(), &held, &seen, &config, &before, &cancel);
@@ -346,23 +230,48 @@ fn builds(c: &Config) -> Vec<Item> {
     let keep = |d: &PathBuf| fs::symlink_metadata(d).map_or(true, |m| m.is_dir()) && !c.keeps(d);
     dirs.retain(keep);
     dirs.into_par_iter()
-        .flat_map(|d| if blocked(&d.join("*")) { root::builds(&d) } else { rules::builds(&d) })
+        .flat_map(|d| if blocked(&d.join("*")) { root::builds(&d, &c.builds) } else { rules::builds(&d, &c.builds) })
         .collect()
+}
+
+/// What exists of the paths in `places`, each with its place.
+fn places<'a>(c: &Config, places: &'a [Place]) -> Vec<(PathBuf, &'a Place)> {
+    // A test must never reach the machine it runs on.
+    let ours = |p: &PathBuf| p.starts_with(&c.home) || (c.system && !cfg!(test));
+    let mut v = vec![];
+    for place in places {
+        for pattern in place.paths.iter().map(|p| expand(&c.home, p)).filter(ours) {
+            v.extend(older(expand_glob(&pattern), place.keep_newest).into_iter().map(|p| (p, place)));
+        }
+    }
+    v
 }
 
 fn caches(c: &Config) -> Vec<Item> {
     let mut v = vec![];
-    for k in CACHES {
-        for path in older(expand_glob(&crate::config::expand(&c.home, k.pattern)), k.keep_newest) {
-            let named = |names: &[&str]| path.file_name().is_some_and(|n| names.iter().any(|m| n == *m));
-            let model = named(MODELS);
-            let any_program = ["~/.cache/*", "~/Library/Caches/*"].contains(&k.pattern);
-            let note = if model { "downloaded models; slow to get again" } else { k.note };
-            let safe = k.safe && !model && (!any_program || named(REFILLED));
-            v.push(Item::new(path, Kind::Cache, safe, note, k.restore));
+    for (path, place) in places(c, &RULES.cache) {
+        let mut item = Item::new(path, Kind::Cache, place.review.is_empty(), place.note.clone(), place.restore.clone());
+        item.warnings.extend((!item.safe).then(|| place.review.clone()));
+        v.push(item);
+    }
+    // The other tables know better what is in some of these folders.
+    let patterns = || RULES.cache.iter().chain(&RULES.installed).flat_map(|p| &p.paths).map(|p| expand(&c.home, p));
+    for path in ["~/.cache", "~/Library/Caches"].iter().flat_map(|d| children(&expand(&c.home, d))) {
+        if patterns().any(|p| fits(&p, &path) || reaches_into(&p, &path)) {
+            continue;
         }
+        let safe = path.file_name().is_some_and(|n| RULES.known_caches.iter().any(|k| n == k.as_str()));
+        v.push(Item::new(path, Kind::Cache, safe, "program cache", ""));
     }
     v
+}
+
+fn installed(c: &Config) -> Vec<Item> {
+    let mut v = places(c, &RULES.installed);
+    // Version managers name some versions twice, by a link such as `latest`, and keep records in hidden files.
+    let hidden = |p: &Path| p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
+    v.retain(|(path, _)| !path.is_symlink() && !hidden(path));
+    v.into_iter().map(|(p, k)| Item::new(p, Kind::Installed, false, k.note.clone(), k.restore.clone())).collect()
 }
 
 fn strays(c: &Config) -> Vec<Item> {
@@ -442,7 +351,7 @@ mod tests {
             names(t.path(), &all(t.path(), "")),
             [
                 (".cache/pip".into(), Kind::Cache, true),
-                (".cache/torch".into(), Kind::Cache, false),
+                (".cache/torch".into(), Kind::Installed, false),
                 (".cache/unknown".into(), Kind::Cache, false),
                 ("new.log".into(), Kind::Stray, false),
                 ("one.log".into(), Kind::Stray, true),
@@ -513,5 +422,44 @@ mod tests {
         assert!(std::process::Command::new("git").arg("-C").arg(&dep).args(["init", "-q"]).status().unwrap().success());
         let items = all(t.path(), "");
         assert!(!items[0].safe && items[0].warnings.len() == 1, "{items:?}");
+    }
+
+    #[test]
+    fn versions_and_models_are_listed_one_by_one_and_left_to_a_person() {
+        let t = home(&[
+            ".cache/huggingface/hub/models--a--b/blobs/x",
+            ".cache/huggingface/token",
+            ".cache/torch/hub/x",
+            ".cache/Google/AndroidStudio2026.1/LocalHistory/x",
+            ".cache/uv/x",
+            ".local/share/mise/installs/node/24.1.0/bin/node",
+            ".local/share/mise/installs/node/.mise.backend.toml",
+            ".nvm/versions/node/v22.0.0/bin/node",
+            ".vscode-server/cli/servers/lru.json",
+            ".vscode-server/cli/servers/Stable-only/x",
+        ]);
+        std::os::unix::fs::symlink("24.1.0", t.path().join(".local/share/mise/installs/node/24")).unwrap();
+        let expected = [
+            (".cache/Google", Kind::Cache, false),
+            (".cache/huggingface/hub/models--a--b", Kind::Installed, false),
+            (".cache/torch", Kind::Installed, false),
+            (".cache/uv", Kind::Cache, true),
+            (".local/share/mise/installs/node/24.1.0", Kind::Installed, false),
+            (".nvm/versions/node/v22.0.0", Kind::Installed, false),
+        ];
+        assert_eq!(names(t.path(), &all(t.path(), "")), expected.map(|(p, k, s)| (p.to_owned(), k, s)));
+    }
+
+    #[test]
+    fn a_rule_of_the_configuration_comes_first() {
+        let t = home(&["a/my.toml", "a/dist/x", "b/dist/x", "c/Cargo.toml", "c/target/x"]);
+        let config = "[[build]]\ndirs = ['dist']\nbeside = ['my.toml']\nnote = 'mine'
+            [[build]]\ndirs = ['target']\nbeside = ['Cargo.toml']\nreview = 'slow'";
+        let items = all(t.path(), config);
+        assert_eq!(
+            names(t.path(), &items),
+            [("a/dist".into(), Kind::Build, true), ("c/target".into(), Kind::Build, false)]
+        );
+        assert_eq!((items[0].note.as_str(), items[1].warnings.as_slice()), ("mine", &["slow".to_owned()][..]));
     }
 }

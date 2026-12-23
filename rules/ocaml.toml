@@ -1,0 +1,12 @@
+# OCaml.
+
+[[build]]
+dirs = ["_build"]
+beside = ["dune-project"]
+note = "Dune build"
+restore = "dune build"
+
+[[cache]]
+paths = ["~/.opam/download-cache"]
+note = "opam downloads"
+restore = "opam install"

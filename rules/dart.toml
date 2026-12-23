@@ -1,0 +1,18 @@
+# Dart and Flutter.
+
+[[build]]
+dirs = ["build"]
+beside = ["pubspec.yaml"]
+note = "Flutter build"
+restore = "flutter build"
+
+[[build]]
+dirs = [".dart_tool"]
+beside = ["pubspec.yaml"]
+note = "Dart cache"
+restore = "dart pub get"
+
+[[cache]]
+paths = ["~/.pub-cache/hosted"]
+note = "Dart packages"
+restore = "dart pub get"

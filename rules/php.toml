@@ -1,0 +1,17 @@
+# PHP.
+
+known_caches = ["composer"]
+
+[[build]]
+dirs = ["vendor"]
+beside = ["composer.json"]
+inside = ["composer/installed.json"]
+listed = ["composer.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "PHP dependencies"
+restore = "composer install"
+
+[[cache]]
+paths = ["~/.composer/cache"]
+note = "Composer cache"
+restore = "composer install"

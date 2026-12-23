@@ -1,0 +1,66 @@
+# Microcontrollers, FPGAs and system images.
+
+known_caches = ["arduino"]
+
+[[build]]
+dirs = [".pio"]
+beside = ["platformio.ini"]
+note = "PlatformIO build"
+restore = "pio run"
+
+[[build]]
+# Its neighbour `cache` holds the numbers of released packages.
+dirs = ["sstate-cache"]
+beside = ["conf/bblayers.conf"]
+note = "Yocto cache"
+restore = "bitbake; takes hours"
+
+[[build]]
+dirs = ["tmp"]
+beside = ["conf/bblayers.conf"]
+note = "Yocto build"
+restore = "bitbake; takes hours"
+review = "the finished images are in it"
+
+[[build]]
+dirs = ["downloads"]
+beside = ["conf/bblayers.conf"]
+note = "Yocto sources"
+restore = "bitbake"
+review = "old sources may no longer be on the network"
+
+[[build]]
+dirs = ["*"]
+inside = ["build/buildroot-config"]
+note = "Buildroot output"
+restore = "make; takes long"
+review = "the finished images are in it, and .config when it was built elsewhere"
+
+[[build]]
+dirs = ["build_dir", "staging_dir"]
+beside = ["feeds.conf.default"]
+note = "OpenWrt build"
+restore = "make; takes long"
+
+[[build]]
+dirs = ["*.cache"]
+beside = ["*.xpr"]
+note = "Vivado cache"
+restore = "open the project"
+
+[[build]]
+dirs = ["*.runs"]
+beside = ["*.xpr"]
+note = "Vivado runs"
+restore = "launch_runs; takes long"
+review = "finished bitstreams and reports are in it"
+
+[[build]]
+dirs = ["db", "incremental_db"]
+beside = ["*.qpf"]
+note = "Quartus database"
+restore = "compile the project"
+
+[[cache]]
+paths = ["~/.platformio/.cache", "~/.espressif/dist", "~/.arduino15/staging"]
+note = "downloads for microcontrollers"

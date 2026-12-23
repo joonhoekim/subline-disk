@@ -1,0 +1,19 @@
+# .NET.
+
+[[build]]
+dirs = ["obj"]
+inside = ["project.assets.json"]
+note = ".NET build"
+restore = "dotnet build"
+
+[[build]]
+dirs = ["bin"]
+beside = ["*.csproj", "*.fsproj", "*.vbproj"]
+note = ".NET build"
+restore = "dotnet build"
+review = "a program started from there may have left its data"
+
+[[cache]]
+paths = ["~/.nuget/packages"]
+note = "NuGet packages"
+restore = "dotnet restore"

@@ -1,0 +1,22 @@
+# Swift, Xcode, CocoaPods.
+
+known_caches = ["CocoaPods", "Homebrew", "org.swift.swiftpm"]
+
+[[build]]
+dirs = ["Pods"]
+beside = ["Podfile"]
+listed = ["Podfile.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "CocoaPods dependencies"
+restore = "pod install"
+
+[[build]]
+dirs = [".build"]
+beside = ["Package.swift"]
+note = "Swift build"
+restore = "swift build"
+
+[[cache]]
+paths = ["~/Library/Developer/Xcode/DerivedData"]
+note = "Xcode builds"
+restore = "xcodebuild"

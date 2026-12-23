@@ -1,0 +1,16 @@
+# Smart contracts.
+
+known_caches = ["hardhat-nodejs"]
+
+[[build]]
+# Its neighbour `cache` holds what is needed to resume a deployment.
+dirs = ["out"]
+beside = ["foundry.toml"]
+note = "Foundry build"
+restore = "forge build"
+
+[[build]]
+dirs = ["artifacts", "cache"]
+beside = ["hardhat.config.*"]
+note = "Hardhat build"
+restore = "hardhat compile"

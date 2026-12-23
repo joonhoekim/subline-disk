@@ -1,0 +1,102 @@
+# Node, Deno, Bun and web frameworks.
+
+known_caches = [
+    "Cypress", "Yarn", "deno", "electron", "electron-builder", "ms-playwright", "node", "node-gyp", "pnpm", "prisma",
+    "puppeteer", "typescript", "yarn",
+]
+
+[[build]]
+dirs = ["node_modules"]
+beside = ["package.json"]
+listed = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "deno.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "Node dependencies"
+restore = "npm · pnpm · yarn install"
+
+[[build]]
+dirs = [".next"]
+beside = ["package.json"]
+note = "Next.js build"
+restore = "next build"
+
+[[build]]
+dirs = [".nuxt", ".output"]
+beside = ["nuxt.config.*", "nitro.config.*"]
+note = "Nuxt build"
+restore = "nuxt build"
+
+[[build]]
+dirs = [".svelte-kit"]
+beside = ["package.json"]
+note = "SvelteKit build"
+restore = "vite build"
+
+[[build]]
+dirs = [".angular"]
+beside = ["package.json"]
+note = "Angular cache"
+restore = "ng build"
+
+[[build]]
+dirs = [".turbo"]
+beside = ["package.json", "turbo.json"]
+holds = ["config.json"]
+holding = "holds the link to a remote cache"
+note = "Turborepo cache"
+restore = "turbo run build"
+
+[[build]]
+dirs = [".nx"]
+beside = ["nx.json"]
+note = "Nx cache"
+restore = "nx run-many -t build"
+
+[[build]]
+dirs = [".parcel-cache"]
+beside = ["package.json"]
+note = "Parcel cache"
+restore = "parcel build"
+
+[[build]]
+dirs = [".astro"]
+beside = ["astro.config.*"]
+note = "Astro cache"
+restore = "astro build"
+
+[[build]]
+dirs = ["storybook-static"]
+beside = ["package.json"]
+note = "Storybook build"
+restore = "storybook build"
+
+[[build]]
+dirs = [".yarn/cache"]
+beside = ["yarn.lock"]
+note = "Yarn packages"
+restore = "yarn install"
+
+[[build]]
+dirs = ["coverage"]
+inside = ["lcov.info", "coverage-final.json", "clover.xml"]
+note = "test coverage"
+restore = "the tests"
+
+[[cache]]
+paths = ["~/.npm/_cacache", "~/.npm/_npx"]
+note = "npm cache"
+restore = "npm install"
+
+[[cache]]
+paths = ["~/.yarn/berry/cache"]
+note = "Yarn cache"
+restore = "yarn install"
+
+[[cache]]
+paths = ["~/.bun/install/cache"]
+note = "Bun cache"
+restore = "bun install"
+
+[[cache]]
+paths = ["~/.local/share/pnpm/store", "~/.pnpm-store", "~/Library/pnpm/store"]
+note = "pnpm store"
+restore = "pnpm install"

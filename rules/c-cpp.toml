@@ -1,0 +1,35 @@
+# C and C++, with the tools many other projects build with.
+
+known_caches = ["ccache", "clangd", "vcpkg"]
+
+[[build]]
+dirs = ["*"]
+inside = ["CMakeCache.txt"]
+sources = ["CMakeLists.txt"]
+note = "CMake build"
+restore = "cmake --build"
+
+[[build]]
+dirs = ["*"]
+inside = ["meson-info/meson-info.json"]
+note = "Meson build"
+restore = "meson setup · ninja"
+
+[[build]]
+dirs = ["*"]
+inside = ["args.gn"]
+note = "GN build"
+restore = "gn gen · ninja"
+review = "args.gn in it holds the build settings"
+
+[[build]]
+dirs = ["buildtrees", "packages", "downloads"]
+beside = ["bootstrap-vcpkg.sh"]
+note = "vcpkg build files"
+restore = "vcpkg install"
+
+[[build]]
+dirs = ["vcpkg_installed"]
+beside = ["vcpkg.json"]
+note = "vcpkg packages"
+restore = "vcpkg install"

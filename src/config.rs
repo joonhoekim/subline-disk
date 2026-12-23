@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::glob;
+use crate::rules::Build;
 
 /// Folders a desktop creates in home, plus usual homes of source code.
 const HOME_KEEP: &[&str] = &[
@@ -41,6 +42,7 @@ struct File {
     stray_in: Vec<String>,
     keep: Vec<String>,
     path: Vec<ExtraFile>,
+    build: Vec<Build>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +81,8 @@ pub struct Config {
     /// Not strays, though what is inside may be offered.
     pub usual: Vec<PathBuf>,
     pub extra: Vec<Extra>,
+    /// Rules for build outputs, besides those that come along.
+    pub builds: Vec<Build>,
 }
 
 impl Config {
@@ -93,6 +97,7 @@ impl Config {
 
     pub fn parse(home: &Path, text: &str) -> Result<Self> {
         let file: File = toml::from_str(text)?;
+        file.build.iter().try_for_each(Build::check)?;
         let all = |v: &[String]| v.iter().map(|s| expand(home, s)).collect::<Vec<_>>();
         let mut projects = vec![home.to_path_buf()];
         projects.extend(all(&file.projects));
@@ -117,6 +122,7 @@ impl Config {
                     keep_newest: e.keep_newest,
                 })
                 .collect(),
+            builds: file.build,
             projects,
             usual,
         })
@@ -157,5 +163,21 @@ mod tests {
     #[test]
     fn an_unknown_key_is_an_error() {
         assert!(Config::parse(Path::new("/h"), "kep = ['temp']").is_err());
+    }
+
+    #[test]
+    fn a_build_rule_without_a_proof_is_an_error() {
+        let rule = |text: &str| Config::parse(Path::new("/h"), &format!("[[build]]\n{text}"));
+        assert!(rule("dirs = ['dist']\nbeside = ['my.toml']").is_ok());
+        assert!(rule("dirs = ['scratch-*']\nby_name = true").is_ok());
+        for bad in [
+            "dirs = ['dist']",
+            "beside = ['my.toml']",
+            "dirs = ['*']\nby_name = true",
+            "dirs = ['*']\nbeside = ['my.toml']",
+            "dirs = ['../dist']\nby_name = true",
+        ] {
+            assert!(rule(bad).is_err(), "{bad}");
+        }
     }
 }

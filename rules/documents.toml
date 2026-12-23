@@ -1,0 +1,37 @@
+# Documents and static sites.
+
+[[build]]
+dirs = [".docusaurus"]
+beside = ["docusaurus.config.*"]
+note = "Docusaurus cache"
+restore = "docusaurus build"
+
+[[build]]
+dirs = [".cache", "public"]
+beside = ["gatsby-config.*"]
+note = "Gatsby build"
+restore = "gatsby build"
+
+[[build]]
+dirs = ["_build"]
+beside = ["conf.py"]
+note = "Sphinx build"
+restore = "make html"
+
+[[build]]
+dirs = ["site"]
+beside = ["mkdocs.yml"]
+note = "MkDocs build"
+restore = "mkdocs build"
+
+[[build]]
+dirs = ["_site", ".jekyll-cache"]
+beside = ["_config.yml"]
+note = "Jekyll build"
+restore = "jekyll build"
+
+[[build]]
+dirs = ["public", "resources/_gen"]
+beside = ["hugo.toml", "hugo.yaml", "hugo.json"]
+note = "Hugo build"
+restore = "hugo"

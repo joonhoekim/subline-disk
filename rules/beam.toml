@@ -1,0 +1,38 @@
+# Elixir, Erlang, Gleam.
+
+[[build]]
+dirs = ["_build"]
+beside = ["mix.exs"]
+note = "Mix build"
+restore = "mix compile"
+
+[[build]]
+dirs = ["deps"]
+beside = ["mix.exs"]
+listed = ["mix.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "Mix dependencies"
+restore = "mix deps.get"
+
+[[build]]
+dirs = [".elixir_ls", ".lexical"]
+beside = ["mix.exs"]
+note = "Elixir editor files"
+restore = "open the project"
+
+[[build]]
+dirs = ["_build"]
+beside = ["rebar.config"]
+note = "Rebar build"
+restore = "rebar3 compile"
+
+[[build]]
+dirs = ["build"]
+beside = ["gleam.toml"]
+note = "Gleam build"
+restore = "gleam build"
+
+[[cache]]
+paths = ["~/.hex/packages"]
+note = "Hex packages"
+restore = "mix deps.get"

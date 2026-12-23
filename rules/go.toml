@@ -1,0 +1,8 @@
+# Go.
+
+known_caches = ["go-build", "golangci-lint", "gopls", "staticcheck"]
+
+[[cache]]
+paths = ["~/go/pkg/mod"]
+note = "Go modules"
+restore = "go mod download"

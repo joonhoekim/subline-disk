@@ -1,0 +1,15 @@
+# Build systems for many languages.
+
+known_caches = ["bazel", "bazelisk", "nix"]
+
+[[build]]
+dirs = ["buck-out"]
+beside = [".buckconfig"]
+note = "Buck build"
+restore = "buck2 build"
+
+[[build]]
+dirs = [".pants.d"]
+beside = ["pants.toml"]
+note = "Pants working files"
+restore = "pants"

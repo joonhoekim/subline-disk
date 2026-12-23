@@ -1,0 +1,20 @@
+# Haskell.
+
+known_caches = ["ghcide", "hie-bios"]
+
+[[build]]
+dirs = ["dist-newstyle"]
+beside = ["cabal.project", "*.cabal"]
+note = "Cabal build"
+restore = "cabal build"
+
+[[build]]
+dirs = [".stack-work"]
+beside = ["stack.yaml", "package.yaml", "*.cabal"]
+note = "Stack build"
+restore = "stack build"
+
+[[cache]]
+paths = ["~/.cabal/packages"]
+note = "Cabal package files"
+restore = "cabal update"

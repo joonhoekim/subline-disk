@@ -1,0 +1,34 @@
+# Game engines and games.
+
+[[build]]
+dirs = ["Library", "Temp", "Logs", "Obj", "obj"]
+beside = ["ProjectSettings/ProjectVersion.txt"]
+note = "Unity import cache"
+restore = "open the project; large ones take long"
+
+[[build]]
+dirs = ["Intermediate", "DerivedDataCache"]
+beside = ["*.uproject", "*.uplugin"]
+note = "Unreal build"
+restore = "open the project; shaders compile again"
+
+[[build]]
+dirs = ["Binaries"]
+beside = ["*.uproject", "*.uplugin"]
+note = "Unreal build"
+restore = "build the project"
+review = "plugins that came without sources have only this"
+
+[[build]]
+dirs = [".godot"]
+beside = ["project.godot"]
+note = "Godot import cache"
+restore = "open the project"
+
+[[cache]]
+paths = [
+    "~/.local/share/Steam/steamapps/shadercache/*",
+    "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/shadercache/*",
+]
+note = "shaders of a Steam game"
+restore = "start the game"

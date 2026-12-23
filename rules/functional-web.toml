@@ -1,0 +1,13 @@
+# Elm and PureScript.
+
+[[build]]
+dirs = ["elm-stuff"]
+beside = ["elm.json"]
+note = "Elm build"
+restore = "elm make"
+
+[[build]]
+dirs = ["output", ".spago"]
+beside = ["spago.yaml", "spago.dhall"]
+note = "PureScript build"
+restore = "spago build"

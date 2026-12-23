@@ -1,0 +1,28 @@
+# Science and data.
+
+known_caches = ["matplotlib"]
+
+[[build]]
+dirs = ["work"]
+beside = ["main.nf", "nextflow.config"]
+note = "Nextflow tasks"
+restore = "nextflow run"
+review = "results that were linked and not copied are only here, and -resume starts over"
+
+[[build]]
+dirs = [".snakemake"]
+beside = ["Snakefile", "workflow/Snakefile"]
+note = "Snakemake environments and records"
+restore = "snakemake"
+review = "it holds what tells finished steps from changed ones"
+
+[[build]]
+dirs = ["wandb"]
+inside = ["latest-run", "debug.log"]
+note = "Weights & Biases runs"
+review = "runs that were not synced are only here"
+
+[[cache]]
+paths = ["~/.julia/compiled"]
+note = "compiled Julia packages"
+restore = "julia"

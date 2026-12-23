@@ -1,0 +1,14 @@
+# Ruby.
+
+[[build]]
+dirs = ["vendor/bundle"]
+beside = ["Gemfile"]
+listed = ["Gemfile.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "Ruby dependencies"
+restore = "bundle install"
+
+[[cache]]
+paths = ["~/.bundle/cache"]
+note = "Bundler cache"
+restore = "bundle install"

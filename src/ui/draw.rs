@@ -1023,6 +1023,7 @@ fn about(kind: Kind) -> &'static str {
             "Folders that a build or an install made in a project. Those with files tracked by git are left out."
         }
         Kind::Cache => "Folders that programs fill again when they need to.",
+        Kind::Installed => "Versions of languages, models and virtual machines. Look which ones you still use.",
         Kind::System => "What package managers and services keep, freed by their own commands.",
         Kind::Stray => "Logs left in home, old downloads, and what lies in folders the configuration names.",
         Kind::Extra => "Paths that the configuration names.",

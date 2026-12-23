@@ -1,0 +1,64 @@
+# Java, Kotlin, Scala, Clojure.
+
+[[build]]
+dirs = ["target"]
+beside = ["pom.xml"]
+note = "Maven build"
+restore = "mvn package"
+
+[[build]]
+dirs = ["build", ".gradle", ".kotlin", ".cxx"]
+beside = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+note = "Gradle build"
+restore = "gradle build"
+
+[[build]]
+dirs = ["target"]
+beside = ["build.sbt", "build.properties"]
+note = "sbt build"
+restore = "sbt compile"
+
+[[build]]
+dirs = [".bloop", ".metals"]
+beside = ["build.sbt", "build.sc", "build.mill", "pom.xml", "build.gradle", "build.gradle.kts"]
+note = "Scala editor files"
+restore = "open the project"
+
+[[build]]
+dirs = ["out"]
+beside = ["build.sc", "build.mill"]
+note = "Mill build"
+restore = "mill compile"
+
+[[build]]
+dirs = [".cpcache"]
+beside = ["deps.edn"]
+note = "Clojure class paths"
+restore = "clj"
+
+[[build]]
+dirs = [".shadow-cljs"]
+beside = ["shadow-cljs.edn"]
+note = "ClojureScript cache"
+restore = "shadow-cljs compile"
+
+[[cache]]
+paths = ["~/.gradle/caches", "~/.gradle/wrapper/dists", "~/.gradle/daemon"]
+note = "Gradle caches and distributions"
+restore = "gradle build"
+
+[[cache]]
+paths = ["~/.m2/repository"]
+note = "Maven repository"
+restore = "mvn package"
+review = "what you installed yourself is only here"
+
+[[cache]]
+paths = ["~/.m2/wrapper/dists"]
+note = "Maven distributions"
+restore = "mvnw"
+
+[[cache]]
+paths = ["~/.ivy2/cache", "~/.sbt/boot"]
+note = "sbt cache"
+restore = "sbt compile"

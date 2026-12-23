@@ -61,18 +61,34 @@ The colours are made from those of the terminal, so that a light theme works as 
 
 | Group | What | Kind |
 |---|---|---|
-| Build outputs | Rust, Node, Python, CMake, Meson, Gradle, Maven, Flutter, Zig, .NET, Haskell, Elixir, Terraform and others | safe |
-| | `node_modules` without a lockfile, a virtual environment without a package list, one with git work inside | review |
-| Caches | Those of cargo, npm, pnpm, bun, Go, Gradle, NuGet, VS Code, and known programs in `~/.cache` | safe |
-| | Caches of other programs and Flatpak apps, `~/.m2/repository`, downloaded models, the trash, earlier versions that an updater left | review |
+| Build outputs | What tools make inside projects, see below | safe |
+| | The same where something may be lost: `node_modules` without a lockfile, a virtual environment without a package list, finished system images, a folder with git work inside | review |
+| Caches | Those of package managers, version managers, browsers, editors, Steam shaders, and known programs in `~/.cache` | safe |
+| | Caches of other programs, Flatpak and Snap apps; conda packages, `~/.m2/repository`, crash dumps, the trash | review |
+| Versions and models | Each Rust toolchain, each version that nvm, pyenv, mise, asdf, SDKMAN and others installed, conda environments, parts of the Android SDK, emulators, Hugging Face, Ollama and other models, virtual machines | review |
 | System | Package files of apt, pacman, dnf and zypper; Docker's build cache; unreferenced Nix store paths | safe |
-| | The systemd journal beyond 200M; earlier NixOS generations | review |
+| | Packages apt no longer needs, such as old kernels; earlier revisions of snaps; unused images and stopped containers of Docker and Podman; the systemd journal beyond 200M; earlier NixOS generations | review |
 | Strays | `*.log` in home, untouched for a month | safe |
 | | Newer logs; downloads over 50M untouched for a month; what lies in folders you name | review |
 
-A folder's name alone is no proof. `target` counts only beside a `Cargo.toml` (or `pom.xml`, `build.sbt`), `build` only
-with the files CMake, Meson, Gradle or Flutter leave. A folder that is a repository itself, or that has files tracked by
-git, is never offered as a build output.
+Build outputs are known for these:
+
+- **Systems languages:** Rust, C and C++ (CMake, Meson, GN, vcpkg, Buck), Zig
+- **Web:** Node, Next.js, Nuxt, SvelteKit, Angular, Astro, Gatsby, Docusaurus, Storybook, Turborepo, Nx, Yarn
+- **Python and science:** virtual environments, tox, Nox, Pixi, PDM, tool caches, Nextflow, Snakemake, W&B
+- **JVM and mobile:** Gradle, Maven, sbt, Mill, Clojure, Android, Flutter, Swift packages, CocoaPods
+- **Other languages:** .NET, PHP, Ruby, Haskell, OCaml, Elixir, Erlang, Gleam, Elm, PureScript
+- **Games:** Unity, Unreal, Godot
+- **Embedded and system images:** PlatformIO, Yocto, Buildroot, OpenWrt, Android itself, Vivado, Quartus
+- **Infrastructure and contracts:** Terraform, Terragrunt, AWS CDK and SAM, Serverless, CI runners, Foundry, Hardhat
+- **Documents:** Sphinx, MkDocs, Jekyll, Hugo
+
+A folder's name alone is no proof. `target` counts only beside a `Cargo.toml` (or `pom.xml`, `build.sbt`), `Library` only
+in a Unity project, `vendor` only with Composer's files. A folder that is a repository itself, or that has files tracked
+by git, is never offered as a build output.
+
+The rules are plain tables in [`rules/`](rules/README.md), one file for each family of tools. To teach sld another tool,
+add a table there; the same `[[build]]` table works in your own configuration.
 
 System items show up only when their program is installed, and are freed by its own command. The details show that
 command before you run it.
@@ -113,6 +129,14 @@ path = "/var/lib/machines/box/root/rel-*"   # * matches within one name
 note = "old releases"
 safe = false                # true lets `a` mark it
 keep_newest = 2             # leave the two that changed last
+
+[[build]]                   # teach it a build output; rules/README.md explains all keys
+dirs = ["dist"]             # the folder…
+beside = ["my-tool.toml"]   # …counts only next to this file
+note = "my tool's build"
+restore = "my-tool build"
 ```
+
+Your own `[[build]]` tables come before the built-in ones, so they can also change how one is treated.
 
 Deletions are recorded in `~/.local/state/subline-disk/removed.tsv` as time, bytes and path.

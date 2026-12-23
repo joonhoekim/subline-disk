@@ -1,85 +1,165 @@
-//! Build outputs by ecosystem. A name alone is no proof: every rule asks for a file that shows what made the folder.
+//! What sld knows about build outputs, caches and installed versions; the facts are in `rules/*.toml`.
+//! A name alone is no proof: a rule for a build output asks for a file that shows what made the folder.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::glob;
 use crate::model::{Item, Kind};
 
-struct Rule {
-    dir: &'static str,
-    /// Any one of these beside the folder…
-    beside: &'static [&'static str],
-    /// …or inside it. With both lists empty the name is enough.
-    inside: &'static [&'static str],
-    what: &'static str,
-    restore: &'static str,
+/// A folder that a tool makes inside a project. `rules/README.md` explains the fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Build {
+    dirs: Vec<String>,
+    beside: Vec<String>,
+    inside: Vec<String>,
+    by_name: bool,
+    sources: Vec<String>,
+    listed: Vec<String>,
+    unlisted: String,
+    holds: Vec<String>,
+    holding: String,
+    review: String,
+    note: String,
+    restore: String,
 }
 
-const fn rule(
-    dir: &'static str,
-    beside: &'static [&'static str],
-    inside: &'static [&'static str],
-    what: &'static str,
-    restore: &'static str,
-) -> Rule {
-    Rule { dir, beside, inside, what, restore }
+/// Paths in fixed places.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Place {
+    pub paths: Vec<String>,
+    pub review: String,
+    pub keep_newest: usize,
+    pub note: String,
+    pub restore: String,
 }
 
-const NPM: &[&str] = &["package.json"];
-const GRADLE: &[&str] = &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+/// The content of one file, and of all of them together.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Rules {
+    pub known_caches: Vec<String>,
+    build: Vec<Build>,
+    pub cache: Vec<Place>,
+    pub installed: Vec<Place>,
+}
 
-const RULES: &[Rule] = &[
-    rule("target", &["Cargo.toml"], &[".rustc_info.json"], "Rust build", "cargo build"),
-    rule("target", &["pom.xml"], &[], "Maven build", "mvn package"),
-    rule("target", &["build.sbt"], &[], "sbt build", "sbt compile"),
-    rule("node_modules", &["package.json"], &[], "Node dependencies", "npm · pnpm · yarn install"),
-    rule(".next", NPM, &[], "Next.js build", "next build"),
-    rule(".nuxt", NPM, &[], "Nuxt build", "nuxt build"),
-    rule(".svelte-kit", NPM, &[], "SvelteKit build", "vite build"),
-    rule(".angular", NPM, &[], "Angular cache", "ng build"),
-    rule(".turbo", NPM, &[], "Turborepo cache", "turbo run build"),
-    rule(".parcel-cache", NPM, &[], "Parcel cache", "parcel build"),
-    rule(".venv", &[], &["pyvenv.cfg"], "Python virtual environment", "uv sync · pip install"),
-    rule("venv", &[], &["pyvenv.cfg"], "Python virtual environment", "uv sync · pip install"),
-    rule("__pycache__", &[], &[], "Python bytecode", "python"),
-    rule(".pytest_cache", &[], &["CACHEDIR.TAG"], "pytest cache", "pytest"),
-    rule(".mypy_cache", &[], &["CACHEDIR.TAG"], "mypy cache", "mypy"),
-    rule(".ruff_cache", &[], &["CACHEDIR.TAG"], "ruff cache", "ruff check"),
-    rule(".tox", &["tox.ini", "pyproject.toml", "setup.cfg"], &[], "tox environments", "tox"),
-    rule("build", &[], &["CMakeCache.txt"], "CMake build", "cmake --build"),
-    rule("build", GRADLE, &[], "Gradle build", "gradle build"),
-    rule("build", &["pubspec.yaml"], &[], "Flutter build", "flutter build"),
-    rule(".gradle", GRADLE, &[], "Gradle cache", "gradle build"),
-    rule(".dart_tool", &["pubspec.yaml"], &[], "Dart cache", "dart pub get"),
-    rule("Pods", &["Podfile"], &[], "CocoaPods dependencies", "pod install"),
-    rule("zig-cache", &["build.zig"], &[], "Zig cache", "zig build"),
-    rule(".zig-cache", &["build.zig"], &[], "Zig cache", "zig build"),
-    rule("zig-out", &["build.zig"], &[], "Zig build", "zig build"),
-    rule("dist-newstyle", &["cabal.project"], &["cache"], "Cabal build", "cabal build"),
-    rule(".stack-work", &["stack.yaml"], &[], "Stack build", "stack build"),
-    rule("_build", &["mix.exs"], &[], "Mix build", "mix compile"),
-    rule("deps", &["mix.exs"], &[], "Mix dependencies", "mix deps.get"),
-    rule("obj", &[], &["project.assets.json"], ".NET build", "dotnet build"),
-    rule(".terraform", &[], &["providers"], "Terraform providers", "terraform init"),
+/// Where two rules fit one folder, the first says what it is.
+const FILES: &[(&str, &str)] = &[
+    ("c-cpp.toml", include_str!("../rules/c-cpp.toml")),
+    ("rust.toml", include_str!("../rules/rust.toml")),
+    ("python.toml", include_str!("../rules/python.toml")),
+    ("zig.toml", include_str!("../rules/zig.toml")),
+    ("build-systems.toml", include_str!("../rules/build-systems.toml")),
+    ("web.toml", include_str!("../rules/web.toml")),
+    ("jvm.toml", include_str!("../rules/jvm.toml")),
+    ("android.toml", include_str!("../rules/android.toml")),
+    ("apple.toml", include_str!("../rules/apple.toml")),
+    ("dart.toml", include_str!("../rules/dart.toml")),
+    ("go.toml", include_str!("../rules/go.toml")),
+    ("dotnet.toml", include_str!("../rules/dotnet.toml")),
+    ("php.toml", include_str!("../rules/php.toml")),
+    ("ruby.toml", include_str!("../rules/ruby.toml")),
+    ("haskell.toml", include_str!("../rules/haskell.toml")),
+    ("ocaml.toml", include_str!("../rules/ocaml.toml")),
+    ("beam.toml", include_str!("../rules/beam.toml")),
+    ("functional-web.toml", include_str!("../rules/functional-web.toml")),
+    ("games.toml", include_str!("../rules/games.toml")),
+    ("embedded.toml", include_str!("../rules/embedded.toml")),
+    ("infrastructure.toml", include_str!("../rules/infrastructure.toml")),
+    ("contracts.toml", include_str!("../rules/contracts.toml")),
+    ("documents.toml", include_str!("../rules/documents.toml")),
+    ("science.toml", include_str!("../rules/science.toml")),
+    ("models.toml", include_str!("../rules/models.toml")),
+    ("version-managers.toml", include_str!("../rules/version-managers.toml")),
+    ("desktop.toml", include_str!("../rules/desktop.toml")),
+    ("editors.toml", include_str!("../rules/editors.toml")),
 ];
 
-const LOCKS: &[&str] =
-    &["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "deno.lock"];
-const PYTHON: &[&str] =
-    &["pyproject.toml", "requirements.txt", "uv.lock", "Pipfile", "setup.py", "setup.cfg", "environment.yml"];
+pub static RULES: LazyLock<Rules> = LazyLock::new(|| {
+    let mut all = Rules::default();
+    for (name, text) in FILES {
+        let one: Rules = toml::from_str(text).unwrap_or_else(|e| panic!("rules/{name}: {e}"));
+        all.known_caches.extend(one.known_caches);
+        all.build.extend(one.build);
+        all.cache.extend(one.cache);
+        all.installed.extend(one.installed);
+    }
+    all
+});
 
-/// Finds build outputs below `root`. Neither symlinks nor other filesystems are followed, and nothing is searched
-/// inside a match.
-pub fn builds(root: &Path) -> Vec<Item> {
+impl Build {
+    /// A rule that would offer folders without any proof is a mistake.
+    pub fn check(&self) -> Result<()> {
+        let about = if self.note.is_empty() { self.dirs.join(", ") } else { self.note.clone() };
+        ensure!(!self.dirs.is_empty(), "build rule \"{about}\": `dirs` is missing");
+        let names = || self.dirs.iter().flat_map(|d| d.split('/'));
+        ensure!(
+            names().all(|n| !["", ".", ".."].contains(&n)),
+            "build rule \"{about}\": `dirs` takes names, not paths"
+        );
+        ensure!(
+            self.by_name || !self.beside.is_empty() || !self.inside.is_empty(),
+            "build rule \"{about}\": needs `beside`, `inside` or `by_name = true`"
+        );
+        let any_name = self.dirs.iter().any(|d| d.rsplit('/').next().is_some_and(|n| n.chars().all(|c| c == '*')));
+        ensure!(
+            !any_name || (!self.by_name && self.beside.is_empty()),
+            "build rule \"{about}\": a folder of any name needs `inside` as its only proof"
+        );
+        Ok(())
+    }
+
+    /// The folder that holds the first part of the name, when the name fits.
+    fn project<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        self.dirs.iter().find_map(|d| {
+            let mut at = path;
+            for part in d.rsplit('/') {
+                if !glob::matches(part, &at.file_name()?.to_string_lossy()) {
+                    return None;
+                }
+                at = at.parent()?;
+            }
+            Some(at)
+        })
+    }
+
+    fn proves<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let project = self.project(path)?;
+        (self.by_name || any(path, &self.inside) || any(project, &self.beside)).then_some(project)
+    }
+
+    /// Why this one may not come back as it was.
+    fn doubts(&self, project: &Path, path: &Path) -> Vec<String> {
+        // The members of a workspace share the file of the folder above them.
+        let listed = || project.ancestors().take(5).any(|a| any(a, &self.listed));
+        let found = [
+            (!self.review.is_empty(), &self.review),
+            (!self.listed.is_empty() && !listed(), &self.unlisted),
+            (any(path, &self.holds), &self.holding),
+        ];
+        found.into_iter().filter(|(applies, _)| *applies).map(|(_, why)| why.clone()).collect()
+    }
+}
+
+/// Finds build outputs below `root`, by the rules in `own` first. Neither symlinks nor other filesystems are followed,
+/// and nothing is searched inside a match.
+pub fn builds(root: &Path, own: &[Build]) -> Vec<Item> {
     let mut found = vec![];
     if let Ok(meta) = fs::metadata(root) {
-        search(root, meta.dev(), 0, &mut found);
+        search(root, own, meta.dev(), 0, &mut found);
     }
     found
 }
 
-fn search(dir: &Path, dev: u64, depth: usize, found: &mut Vec<Item>) {
+fn search(dir: &Path, own: &[Build], dev: u64, depth: usize, found: &mut Vec<Item>) {
     if depth > 12 {
         return;
     }
@@ -88,58 +168,51 @@ fn search(dir: &Path, dev: u64, depth: usize, found: &mut Vec<Item>) {
             continue;
         }
         let (path, name) = (e.path(), e.file_name());
-        match output(dir, &path, &name.to_string_lossy()) {
+        match output(&path, own) {
             Some(item) => found.push(item),
             // Packages without a project beside them belong to an installed program, as does an Electron app.
             None if name == ".git" || name == "node_modules" => {}
             None if name == "app" && dir.ends_with("resources") => {}
-            None if e.metadata().is_ok_and(|m| m.dev() == dev) => search(&path, dev, depth + 1, found),
+            // A conda installation or environment: all that is in there is installed.
+            None if path.join("conda-meta").is_dir() => {}
+            None if e.metadata().is_ok_and(|m| m.dev() == dev) => search(&path, own, dev, depth + 1, found),
             None => {}
         }
     }
 }
 
-fn any(at: &Path, names: &[&str]) -> bool {
-    names.iter().any(|n| at.join(n).exists())
+/// True when `at` has one of `names`, in which `*` matches within the last part.
+fn any(at: &Path, names: &[String]) -> bool {
+    names.iter().any(|n| {
+        let path = at.join(n);
+        if !n.contains('*') {
+            return path.exists();
+        }
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+        let name = name.to_string_lossy();
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| glob::matches(&name, &e.file_name().to_string_lossy()))
+    })
 }
 
-fn output(dir: &Path, path: &Path, name: &str) -> Option<Item> {
+fn output(path: &Path, own: &[Build]) -> Option<Item> {
     // A repository of its own is somebody's work, also when a build ran right in it.
-    if any(path, &[".git", ".hg", ".svn", ".jj"]) {
+    if [".git", ".hg", ".svn", ".jj"].iter().any(|n| path.join(n).exists()) {
         return None;
     }
-    // Meson and CMake build folders have any name.
-    if path.join("meson-info/meson-info.json").exists() {
-        return Some(Item::new(path.into(), Kind::Build, true, "Meson build", "meson setup · ninja"));
+    let mut hits = own.iter().chain(&RULES.build).filter_map(|r| r.proves(path).map(|project| (r, project)));
+    let (rule, project) = hits.next()?;
+    // An in-source build has its files beside the sources: that folder is no output, whatever else fits.
+    if any(path, &rule.sources) || hits.any(|(r, _)| any(path, &r.sources)) {
+        return None;
     }
-    let r = RULES.iter().find(|r| {
-        r.dir == name && ((r.beside.is_empty() && r.inside.is_empty()) || any(dir, r.beside) || any(path, r.inside))
-    });
-    // An in-source CMake build has its cache beside the sources: that folder is no output.
-    if path.join("CMakeCache.txt").exists() {
-        return (!path.join("CMakeLists.txt").exists())
-            .then(|| Item::new(path.into(), Kind::Build, true, "CMake build", "cmake --build"));
-    }
-    let r = r?;
-    let mut item = Item::new(path.into(), Kind::Build, true, r.what, r.restore);
-    if let Some(why) = doubt(dir, path, r.dir) {
-        item.safe = false;
-        item.warnings.push(why.into());
-    }
+    let mut item = Item::new(path.into(), Kind::Build, true, rule.note.clone(), rule.restore.clone());
+    item.warnings = rule.doubts(project, path);
+    item.safe = item.warnings.is_empty();
     Some(item)
-}
-
-/// Why this one may not come back as it was.
-fn doubt(dir: &Path, path: &Path, rule: &str) -> Option<&'static str> {
-    // The members of a workspace share the file of the folder above them.
-    let listed = |names| dir.ancestors().take(5).any(|a| any(a, names));
-    match rule {
-        "node_modules" if !listed(LOCKS) => Some("no lockfile: other versions may come back"),
-        ".venv" | "venv" if !listed(PYTHON) => Some("no list of the installed packages beside it"),
-        // Without it, the next `apply` would go to the default workspace.
-        ".terraform" if path.join("environment").exists() => Some("holds the selected Terraform workspace"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -174,7 +247,7 @@ mod tests {
         make(&["source/build/CMakeCache.txt", "source/build/CMakeLists.txt"]);
         make(&["code/resources/app/package.json", "code/resources/app/node_modules/a/x"]);
         make(&["node/lib/node_modules/npm/package.json", "node/lib/node_modules/npm/node_modules/a/x"]);
-        let mut found: Vec<_> = builds(t.path())
+        let mut found: Vec<_> = builds(t.path(), &[])
             .into_iter()
             .map(|i| i.path.strip_prefix(t.path()).unwrap().display().to_string())
             .collect();
@@ -196,8 +269,100 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, "x").unwrap();
         }
-        let found = builds(t.path());
+        let found = builds(t.path(), &[]);
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|i| !i.safe && i.warnings.len() == 1));
+    }
+
+    #[test]
+    fn every_rule_file_is_used() {
+        let mut there: Vec<_> = fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/rules"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".toml"))
+            .collect();
+        let mut used: Vec<_> = FILES.iter().map(|(name, _)| *name).collect();
+        there.sort();
+        used.sort();
+        assert_eq!(there, used, "add the file to FILES in src/rules.rs");
+    }
+
+    #[test]
+    fn the_rules_that_come_along_are_sound() {
+        let r = &*RULES;
+        for b in &r.build {
+            b.check().unwrap();
+            assert!(!b.note.is_empty(), "{b:?}");
+            assert_eq!(b.listed.is_empty(), b.unlisted.is_empty(), "{b:?}");
+            assert_eq!(b.holds.is_empty(), b.holding.is_empty(), "{b:?}");
+            // Without a way back there must be a warning.
+            assert!(!b.restore.is_empty() || !b.review.is_empty(), "{b:?}");
+        }
+        let places: Vec<_> = r.cache.iter().chain(&r.installed).collect();
+        assert!(places.iter().all(|p| !p.paths.is_empty() && !p.note.is_empty()));
+        assert!(places.iter().flat_map(|p| &p.paths).all(|p| p.starts_with("~/") || p.starts_with("/var/")));
+        assert!(r.installed.iter().all(|p| p.review.is_empty()));
+    }
+
+    /// Each project as its tool leaves it, with what is found, and `?` for what a person has to look at.
+    #[test]
+    fn projects_of_many_kinds() {
+        for (files, expected) in [
+            // One folder name, many tools.
+            ("mix.exs mix.lock _build/dev/x deps/phoenix/mix.exs", "_build deps"),
+            ("docs/conf.py docs/_build/html/index.html", "docs/_build"),
+            ("dune-project _build/log", "_build"),
+            ("plain/_build/x plain/out/x plain/site/x plain/public/x plain/vendor/x plain/bin/x plain/Library/x", ""),
+            // Go keeps its dependencies in `vendor` as sources.
+            ("go.mod vendor/modules.txt", ""),
+            ("composer.json composer.lock vendor/autoload.php", "vendor"),
+            ("composer.json vendor/autoload.php", "vendor?"),
+            ("Gemfile Gemfile.lock vendor/bundle/ruby/x vendor/assets/logo.png", "vendor/bundle"),
+            ("app/App.csproj app/bin/Debug/App.dll app/obj/project.assets.json", "app/bin? app/obj"),
+            ("scripts/bin/tool", ""),
+            // Games: what a person saved or made stays.
+            ("ProjectSettings/ProjectVersion.txt Library/x Temp/x Assets/x UserSettings/x", "Library Temp"),
+            ("G.uproject Intermediate/x DerivedDataCache/x Saved/x Content/x", "DerivedDataCache Intermediate"),
+            ("project.godot .godot/imported/x", ".godot"),
+            // Web.
+            ("astro.config.mjs .astro/x public/logo.svg src/x", ".astro"),
+            ("gatsby-config.js .cache/x public/index.html", ".cache public"),
+            ("hugo.toml public/index.html static/x resources/_gen/x", "public resources/_gen"),
+            ("package.json .turbo/config.json", ".turbo?"),
+            ("package.json yarn.lock .yarn/cache/x.zip .yarn/releases/yarn.cjs", ".yarn/cache"),
+            // Phones.
+            ("Package.swift .build/x", ".build"),
+            ("settings.gradle.kts app/build.gradle.kts app/build/x app/.cxx/x .gradle/x", ".gradle app/.cxx app/build"),
+            // Infrastructure: state is not a cache.
+            ("main.tf .terraform/providers/x terraform.tfstate.d/dev/x", ".terraform"),
+            ("terragrunt.hcl .terragrunt-cache/x", ".terragrunt-cache?"),
+            // Hardware and images.
+            ("platformio.ini .pio/build/x", ".pio"),
+            ("a.xpr a.cache/x a.runs/x a.srcs/x", "a.cache a.runs?"),
+            (
+                "build/conf/bblayers.conf build/tmp/x build/sstate-cache/x build/cache/x",
+                "build/sstate-cache build/tmp?",
+            ),
+            // Science.
+            ("main.nf work/ab/x", "work?"),
+            ("pixi.toml pixi.lock .pixi/envs/x .pixi/config.toml", ".pixi/envs"),
+            ("miniconda3/conda-meta/history miniconda3/lib/__pycache__/x", ""),
+            ("train.py wandb/latest-run/x", "wandb?"),
+            // Any name.
+            ("my-env/pyvenv.cfg requirements-dev.txt", "my-env"),
+            ("rust-out/.rustc_info.json", "rust-out"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            for f in files.split(' ') {
+                let p = t.path().join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "x").unwrap();
+            }
+            let name = |i: &Item| i.path.strip_prefix(t.path()).unwrap().display().to_string();
+            let mark = |i: &Item| name(i) + if i.safe { "" } else { "?" };
+            let mut found: Vec<_> = builds(t.path(), &[]).iter().map(mark).collect();
+            found.sort();
+            assert_eq!(found.join(" "), expected, "{files}");
+        }
     }
 }

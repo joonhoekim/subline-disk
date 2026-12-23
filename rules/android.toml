@@ -1,0 +1,21 @@
+# Android apps and the system itself.
+
+[[build]]
+dirs = ["out"]
+beside = ["build/envsetup.sh"]
+note = "Android system build"
+restore = "m; takes hours"
+review = "the finished images are in it"
+
+[[cache]]
+paths = ["~/.android/cache", "~/.android/build-cache"]
+note = "Android cache"
+
+[[installed]]
+paths = ["~/Android/Sdk/ndk/*", "~/Android/Sdk/system-images/*", "~/Android/Sdk/platforms/*", "~/Android/Sdk/build-tools/*"]
+note = "part of the Android SDK"
+restore = "sdkmanager"
+
+[[installed]]
+paths = ["~/.android/avd/*.avd"]
+note = "Android emulator with its apps and data"

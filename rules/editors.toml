@@ -1,0 +1,12 @@
+# Editors and other tools of developers.
+
+known_caches = ["starship"]
+
+[[cache]]
+paths = ["~/.config/*/CachedExtensionVSIXs"]
+note = "editor extension packages"
+
+[[installed]]
+paths = ["~/.vscode-server/cli/servers/Stable-*", "~/.vscode-server/bin/*", "~/.local/share/claude/versions/*"]
+note = "earlier version, left by its updater"
+keep_newest = 1

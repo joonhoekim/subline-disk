@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     Build,
     Cache,
+    Installed,
     System,
     Stray,
     Extra,
@@ -17,12 +18,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Picked, Kind::Build, Kind::Cache, Kind::System, Kind::Stray, Kind::Extra];
+    pub const ALL: [Kind; 7] =
+        [Kind::Picked, Kind::Build, Kind::Cache, Kind::Installed, Kind::System, Kind::Stray, Kind::Extra];
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Build => "Build outputs",
             Kind::Cache => "Caches",
+            Kind::Installed => "Versions and models",
             Kind::System => "System",
             Kind::Stray => "Strays",
             Kind::Extra => "Configured",

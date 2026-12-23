@@ -1,0 +1,13 @@
+# Machine learning models.
+
+[[installed]]
+paths = ["~/.cache/huggingface/hub/*--*", "~/.cache/huggingface/datasets", "~/.cache/huggingface/xet"]
+note = "downloaded models and data; slow to get again"
+restore = "hf download"
+
+[[installed]]
+paths = [
+    "~/.cache/torch", "~/.cache/whisper", "~/.cache/modelscope", "~/.cache/lm-studio", "~/.lmstudio/models/*/*",
+    "~/.ollama/models", "~/.keras", "~/nltk_data", "~/.local/share/nomic.ai/GPT4All",
+]
+note = "downloaded models; slow to get again"

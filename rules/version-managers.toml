@@ -1,0 +1,15 @@
+# Version managers for many languages.
+
+[[cache]]
+paths = ["~/.nvm/.cache", "~/.pyenv/cache", "~/.rbenv/cache", "~/.sdkman/archives", "~/.asdf/downloads", "~/.ghcup/cache"]
+note = "downloads of a version manager"
+
+[[installed]]
+paths = [
+    "~/.nvm/versions/node/*", "~/.local/share/fnm/node-versions/*", "~/.volta/tools/image/node/*",
+    "~/.pyenv/versions/*", "~/.local/share/uv/python/*", "~/.rbenv/versions/*", "~/.sdkman/candidates/*/*",
+    "~/.asdf/installs/*/*", "~/.local/share/mise/installs/*/*", "~/.ghcup/ghc/*", "~/.stack/programs/*/*",
+    "~/.konan/kotlin-native-*", "~/fvm/versions/*", "~/go/sdk/*",
+]
+note = "version of a language or tool"
+restore = "its version manager"

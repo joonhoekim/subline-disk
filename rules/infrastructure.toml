@@ -1,0 +1,67 @@
+# Infrastructure, containers, CI and virtual machines.
+
+known_caches = ["act", "trivy"]
+
+[[build]]
+dirs = [".terraform"]
+inside = ["providers", "modules"]
+# Without it, the next `apply` would go to the default workspace.
+holds = ["environment"]
+holding = "holds the selected Terraform workspace"
+note = "Terraform providers"
+restore = "terraform init"
+
+[[build]]
+dirs = [".terragrunt-cache"]
+beside = ["terragrunt.hcl"]
+note = "Terragrunt cache"
+restore = "terragrunt init"
+review = "with a local backend, the state is in it"
+
+[[build]]
+dirs = ["cdk.out"]
+beside = ["cdk.json"]
+note = "AWS CDK output"
+restore = "cdk synth"
+
+[[build]]
+dirs = [".aws-sam"]
+beside = ["template.yaml", "template.yml", "samconfig.toml"]
+note = "AWS SAM build"
+restore = "sam build"
+
+[[build]]
+dirs = [".serverless"]
+beside = ["serverless.yml", "serverless.yaml", "serverless.ts"]
+note = "Serverless package"
+restore = "serverless package"
+
+[[build]]
+dirs = ["_work"]
+beside = [".runner"]
+note = "working folders of a GitHub Actions runner"
+restore = "the next job"
+review = "a job may be using it, and what jobs left there is gone"
+
+[[cache]]
+paths = ["~/.terraform.d/plugin-cache", "~/.pulumi/plugins"]
+note = "infrastructure plugins"
+restore = "terraform init · pulumi install"
+
+[[cache]]
+paths = ["~/.kube/cache", "~/.minikube/cache"]
+note = "Kubernetes cache"
+
+[[cache]]
+paths = ["~/.apptainer/cache", "~/.singularity/cache"]
+note = "container image cache"
+restore = "apptainer pull"
+
+[[installed]]
+paths = ["~/.vagrant.d/boxes/*"]
+note = "Vagrant box"
+restore = "vagrant box add"
+
+[[installed]]
+paths = ["~/.local/share/gnome-boxes/images/*", "~/.local/share/libvirt/images/*", "~/VirtualBox VMs/*"]
+note = "virtual machine with all that is in it"

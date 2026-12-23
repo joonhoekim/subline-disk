@@ -25,7 +25,8 @@ pub const ARG: &str = "__as-root";
 enum Request {
     /// The flag asks for git warnings too.
     Measure(Vec<PathBuf>, bool),
-    Builds(PathBuf),
+    /// With the rules of the configuration.
+    Builds(PathBuf, Vec<rules::Build>),
     Glob(PathBuf),
     Held,
     Remove {
@@ -160,9 +161,9 @@ pub fn trees(paths: &[PathBuf], cancel: &AtomicBool) -> HashMap<PathBuf, Node> {
     measure(paths, false, cancel).into_iter().map(|(p, m)| (p, m.node)).collect()
 }
 
-pub fn builds(dir: &Path) -> Vec<Item> {
+pub fn builds(dir: &Path, own: &[rules::Build]) -> Vec<Item> {
     let mut found = vec![];
-    ask(&Request::Builds(dir.into()), &AtomicBool::new(false), &mut |r| {
+    ask(&Request::Builds(dir.into(), own.to_vec()), &AtomicBool::new(false), &mut |r| {
         if let Reply::Items(items) = r {
             found = items;
         }
@@ -226,8 +227,8 @@ pub fn serve() -> Result<()> {
             }
             Ok(())
         }
-        Request::Builds(dir) => {
-            let mut items = rules::builds(&dir);
+        Request::Builds(dir, own) => {
+            let mut items = rules::builds(&dir, &own);
             items.retain(|i| text(&i.path));
             say(Reply::Items(items));
             Ok(())

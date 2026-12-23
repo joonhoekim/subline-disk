@@ -1,0 +1,69 @@
+# Python.
+
+known_caches = ["mypy", "pdm", "pip", "pre-commit", "pypoetry", "rattler", "ruff", "uv"]
+
+[[build]]
+dirs = ["*"]
+inside = ["pyvenv.cfg"]
+listed = ["pyproject.toml", "requirements*.txt", "uv.lock", "Pipfile", "setup.py", "setup.cfg", "environment.yml"]
+unlisted = "no list of the installed packages beside it"
+note = "Python virtual environment"
+restore = "uv sync · pip install"
+
+[[build]]
+dirs = ["__pycache__"]
+by_name = true
+note = "Python bytecode"
+restore = "python"
+
+[[build]]
+dirs = [".pytest_cache", ".mypy_cache", ".ruff_cache"]
+inside = ["CACHEDIR.TAG"]
+note = "cache of a Python tool"
+restore = "the tool"
+
+[[build]]
+dirs = [".tox"]
+beside = ["tox.ini", "tox.toml", "pyproject.toml", "setup.cfg"]
+note = "tox environments"
+restore = "tox"
+
+[[build]]
+dirs = [".nox"]
+beside = ["noxfile.py"]
+note = "Nox environments"
+restore = "nox"
+
+[[build]]
+# Beside them, `config.toml` holds settings.
+dirs = [".pixi/envs"]
+beside = ["pixi.toml", "pyproject.toml"]
+listed = ["pixi.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "Pixi environments"
+restore = "pixi install"
+
+[[build]]
+dirs = ["__pypackages__"]
+beside = ["pyproject.toml"]
+listed = ["pdm.lock"]
+unlisted = "no lockfile: other versions may come back"
+note = "Python dependencies"
+restore = "pdm install"
+
+[[build]]
+dirs = [".eggs"]
+beside = ["setup.py"]
+note = "Python build dependencies"
+restore = "pip install ."
+
+[[cache]]
+paths = ["~/miniconda3/pkgs", "~/miniforge3/pkgs", "~/mambaforge/pkgs", "~/anaconda3/pkgs", "~/.conda/pkgs"]
+note = "conda packages"
+restore = "conda install"
+review = "environments made with soft links stop working"
+
+[[installed]]
+paths = ["~/miniconda3/envs/*", "~/miniforge3/envs/*", "~/mambaforge/envs/*", "~/anaconda3/envs/*", "~/.conda/envs/*"]
+note = "conda environment"
+restore = "conda env create, when its packages are listed somewhere"

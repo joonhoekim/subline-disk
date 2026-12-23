@@ -1,0 +1,35 @@
+# Rust.
+
+known_caches = ["sccache"]
+
+[[build]]
+dirs = ["*"]
+inside = [".rustc_info.json"]
+note = "Rust build"
+restore = "cargo build"
+
+[[build]]
+dirs = ["target"]
+beside = ["Cargo.toml"]
+note = "Rust build"
+restore = "cargo build"
+
+[[cache]]
+paths = ["~/.cargo/registry/src", "~/.cargo/registry/cache"]
+note = "crates"
+restore = "cargo build"
+
+[[cache]]
+paths = ["~/.cargo/git/checkouts", "~/.cargo/git/db"]
+note = "git dependencies of crates"
+restore = "cargo build"
+
+[[cache]]
+paths = ["~/.rustup/downloads", "~/.rustup/tmp"]
+note = "unfinished rustup downloads"
+restore = "rustup update"
+
+[[installed]]
+paths = ["~/.rustup/toolchains/*"]
+note = "Rust toolchain"
+restore = "rustup toolchain install"
