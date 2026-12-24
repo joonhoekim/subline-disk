@@ -3,8 +3,8 @@
 A terminal program that shows what fills a disk and deletes what you choose: build outputs, caches, old logs, and
 whatever you find yourself while looking around. The command is `sld`.
 
-It runs on Linux, in any terminal and on any distribution. It belongs to the Subline family by name only: neither the
-Subline desktop nor subline-terminal is needed.
+It runs on Linux, on any distribution, and on macOS, in any terminal. It belongs to the Subline family by name only:
+neither the Subline desktop nor subline-terminal is needed.
 
 ```
   Clean    Disk    History                                                        228G free of 316G
@@ -41,7 +41,7 @@ tools/sandbox.sh
 ```
 
 This runs `sld` in a made-up home with builds, caches and old files. Deleting there is real, but everything outside that
-home is read-only. It needs [bubblewrap](https://github.com/containers/bubblewrap).
+home is read-only. On Linux it needs [bubblewrap](https://github.com/containers/bubblewrap).
 
 ## Use
 
@@ -71,11 +71,11 @@ The colours are made from those of the terminal, so that a light theme works as 
 |---|---|---|
 | Build outputs | What tools make inside projects, see below | safe |
 | | The same where something may be lost: `node_modules` without a lockfile, a virtual environment without a package list, finished system images, a folder with git work inside | review |
-| Caches | Those of package managers, version managers, browsers, editors, Steam shaders, and known programs in `~/.cache` | safe |
-| | Caches of other programs, Flatpak and Snap apps; conda packages, `~/.m2/repository`, crash dumps, the trash | review |
-| Versions and models | Each Rust toolchain, each version that nvm, pyenv, mise, asdf, SDKMAN and others installed, conda environments, parts of the Android SDK, emulators, Hugging Face, Ollama and other models, virtual machines | review |
+| Caches | Those of package managers, version managers, browsers, editors, Xcode, Steam shaders, and known programs in `~/.cache` and `~/Library/Caches` | safe |
+| | Caches of other programs, Flatpak and Snap apps; conda packages, `~/.m2/repository`, crash dumps and reports, the trash | review |
+| Versions and models | Each Rust toolchain, each version that nvm, pyenv, mise, asdf, SDKMAN and others installed, conda environments, parts of the Android SDK, emulators, Hugging Face, Ollama and other models, virtual machines; Xcode's device support files and archives, backups of iPhones | review |
 | System | Package files of apt, pacman, dnf and zypper; Docker's build cache; unreferenced Nix store paths | safe |
-| | Packages apt no longer needs, such as old kernels; earlier revisions of snaps; unused images and stopped containers of Docker and Podman; the systemd journal beyond 200M; earlier NixOS generations | review |
+| | Packages apt no longer needs, such as old kernels; earlier revisions of snaps; unused images and stopped containers of Docker and Podman; the systemd journal beyond 200M; earlier NixOS and nix-darwin generations; what `brew cleanup` removes; simulators that Xcode can no longer start | review |
 | Strays | `*.log` in home, untouched for a month | safe |
 | | Newer logs; downloads over 50M untouched for a month; what lies in folders you name | review |
 
@@ -105,6 +105,8 @@ command before you run it.
 
 - Home itself, your project roots, `~/.ssh`, `~/.gnupg`, `~/.config` as a whole, the Nix store, and system folders
 - A folder that a running program uses, or that has something mounted inside; checked again right before deleting
+- On macOS also `~/Library` and its main folders as such, keychains, what iCloud Drive and other cloud folders hold, and
+  what Homebrew or MacPorts installed
 - A path that is no longer the same folder as when it was found
 - What `keep` names, and every folder that holds such a path
 
@@ -114,6 +116,16 @@ Uncommitted files, unpushed commits and stashes of all git repositories inside a
 shown in red, and make it *review*. Whether a commit is pushed is judged from the last fetch.
 
 There is no trash: the point is to get the space back.
+
+## On macOS
+
+- macOS keeps folders such as the trash, Mail and the data of other apps from the terminal, and asks before it opens
+  Downloads or Documents. sudo does not change that. To see and delete everything, allow your terminal *Full Disk Access*
+  in System Settings → Privacy & Security, and start it again. Without it these folders are *not readable*, and the trash
+  is not offered.
+- Less space may come back than was shown: copies made by the Finder share their blocks but count in full, and local
+  Time Machine snapshots hold deleted files until macOS removes them. `tmutil listlocalsnapshots /` lists those.
+- Files that are only in iCloud count as nothing, and looking at them does not download them.
 
 ## Paths owned by root
 

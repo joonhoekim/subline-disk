@@ -43,8 +43,40 @@ impl Allowed {
     }
 }
 
+/// Folders in home that programs expect to be there.
+const OWN: &[&str] = &[".config", ".local/share", ".local/state", ".local/bin"];
+const OWN_MAC: &[&str] = &[
+    ".Trash",
+    "Library/Application Support",
+    "Library/Caches",
+    "Library/Containers",
+    "Library/Developer",
+    "Library/Group Containers",
+    "Library/Preferences",
+];
+
+/// Outside home, what lies this many names deep may go.
+const DEEP: &[(&str, usize)] =
+    &[("/var", 4), ("/opt", 3), ("/root", 3), ("/srv", 3), ("/tmp", 3), ("/mnt", 4), ("/media", 4)];
+/// `/var` and `/tmp` are links into `/private`, and most of `/var` belongs to the system.
+const DEEP_MAC: &[(&str, usize)] = &[
+    ("/tmp", 3),
+    ("/private/tmp", 4),
+    ("/var/tmp", 4),
+    ("/private/var/tmp", 5),
+    ("/var/folders", 7),
+    ("/private/var/folders", 8),
+    ("/opt", 3),
+    ("/Users/Shared", 4),
+    ("/Volumes", 4),
+];
+
 /// Refuses paths whose loss would break the account or the system.
 pub fn check(path: &Path, allowed: &Allowed) -> Result<()> {
+    check_on(cfg!(target_os = "macos"), path, allowed)
+}
+
+fn check_on(mac: bool, path: &Path, allowed: &Allowed) -> Result<()> {
     let home = &allowed.home;
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         bail!("not an absolute path");
@@ -52,17 +84,24 @@ pub fn check(path: &Path, allowed: &Allowed) -> Result<()> {
     if path.starts_with("/nix") {
         bail!("the nix store is freed by its garbage collector only");
     }
-    let own = [".config", ".local/share", ".local/state", ".local/bin"].map(|d| home.join(d));
+    if mac && ["/opt/homebrew", "/opt/local"].iter().any(|d| path.starts_with(d)) {
+        bail!("installed packages are removed by their package manager only");
+    }
+    let own: Vec<_> = OWN.iter().chain(if mac { OWN_MAC } else { &[] }).map(|d| home.join(d)).collect();
     if home.starts_with(path) || own.iter().chain(&allowed.roots).any(|d| d.starts_with(path)) {
         bail!("home and project roots themselves stay");
     }
-    if [".ssh", ".gnupg"].iter().any(|d| path.starts_with(home.join(d))) {
+    let keys: &[&str] = if mac { &[".ssh", ".gnupg", "Library/Keychains"] } else { &[".ssh", ".gnupg"] };
+    if keys.iter().any(|d| path.starts_with(home.join(d))) {
         bail!("folders with keys stay");
+    }
+    if mac && ["Library/Mobile Documents", "Library/CloudStorage"].iter().any(|d| path.starts_with(home.join(d))) {
+        bail!("it would go from the cloud and from all other devices too");
     }
     if allowed.keep.iter().any(|k| glob::covers(k, path) || glob::reaches_into(k, path)) {
         bail!("the configuration keeps it");
     }
-    let deep = [("/var", 4), ("/opt", 3), ("/root", 3), ("/srv", 3), ("/tmp", 3), ("/mnt", 4), ("/media", 4)];
+    let deep = if mac { DEEP_MAC } else { DEEP };
     let inside = path.starts_with(home)
         || allowed.roots.iter().any(|r| path.starts_with(r))
         || deep.iter().any(|(top, parts)| path.starts_with(top) && path.components().count() >= *parts);
@@ -171,7 +210,15 @@ impl Removal<'_> {
         if self.cancel.load(Relaxed) {
             bail!("stopped; part of it may be gone");
         }
-        let fail = |e: Errno| anyhow::Error::from(io::Error::from(e)).context(path.display().to_string());
+        let fail = |e: Errno| {
+            // Not a matter of the owner: privacy settings, a locked file or system protection, for root as well.
+            let hint = if cfg!(target_os = "macos") && e == Errno::PERM {
+                " (locked, or the terminal needs Full Disk Access)"
+            } else {
+                ""
+            };
+            anyhow::Error::from(io::Error::from(e)).context(format!("{}{hint}", path.display()))
+        };
         let stat = statat(at, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fail)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             unlinkat(at, name, AtFlags::empty()).map_err(fail)?;
@@ -261,10 +308,60 @@ mod tests {
             "/home/u/kept/x",
             "/home/u/.cache/a/gem/x",
         ] {
-            assert!(check(Path::new(p), &a).is_err(), "{p}");
+            assert!(check_on(false, Path::new(p), &a).is_err(), "{p}");
         }
         for p in ["/home/u/git/a/target", "/home/u/.cache/x", "/var/lib/other", "/root/.debug", "/data/src/a/target"] {
-            assert!(check(Path::new(p), &a).is_ok(), "{p}");
+            assert!(check_on(false, Path::new(p), &a).is_ok(), "{p}");
+        }
+    }
+
+    #[test]
+    fn refuses_what_must_stay_on_a_mac() {
+        let a = allowed(Path::new("/Users/u"));
+        for p in [
+            "/Users",
+            "/Users/u",
+            "/Users/v/x",
+            "/Users/Shared",
+            "/Users/u/Library",
+            "/Users/u/Library/Caches",
+            "/Users/u/Library/Application Support",
+            "/Users/u/Library/Keychains/login.keychain-db",
+            "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/x",
+            "/Users/u/Library/CloudStorage/Dropbox/x",
+            "/Users/u/.Trash",
+            "/Users/u/.ssh/id",
+            "/Applications/Safari.app",
+            "/Library/Caches/x",
+            "/System/Volumes/Data/Users/u/x",
+            "/Volumes/Backup",
+            "/nix/store/x",
+            "/opt/homebrew",
+            "/opt/homebrew/Cellar/jq",
+            "/private/tmp",
+            "/private/var/db/dslocal",
+            "/private/var/folders/ab/cd/T",
+            "/private/var/tmp",
+            "/usr/local/lib",
+            "/var/db/dslocal/nodes",
+            "/var/lib/other",
+        ] {
+            assert!(check_on(true, Path::new(p), &a).is_err(), "{p}");
+        }
+        for p in [
+            "/Users/u/.Trash/x",
+            "/Users/u/Library/Caches/pip",
+            "/Users/u/Library/Developer/Xcode/DerivedData",
+            "/Users/Shared/x",
+            "/Volumes/Backup/x",
+            "/opt/tool",
+            "/private/tmp/x",
+            "/private/var/folders/ab/cd/T/x",
+            "/private/var/tmp/_bazel_u",
+            "/tmp/x",
+            "/var/tmp/_bazel_u",
+        ] {
+            assert!(check_on(true, Path::new(p), &a).is_ok(), "{p}");
         }
     }
 

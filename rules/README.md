@@ -64,6 +64,8 @@ tables of a file. All other names there are offered for review, because some hol
 - helm: plugins
 - renv, in `R`: the packages that projects link to
 
+Names there that begin with `com.apple.` belong to macOS itself and are offered only when they are known.
+
 ## Check it
 
 `projects_of_many_kinds` in `src/rules.rs` takes a line for each tool: the files of a project, and what is found.

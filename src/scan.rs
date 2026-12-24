@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, expand};
-use crate::glob::{blocked, children, fits, glob, reaches_into};
+use crate::glob::{self, children, fits, glob, reaches_into};
 use crate::held::Held;
 use crate::model::{Item, Kind, days_since};
 use crate::rules::{self, Place, RULES};
@@ -182,7 +182,7 @@ fn needs_root(path: &Path) -> bool {
 
 /// Matches with the time of their last change.
 fn expand_glob(pattern: &Path) -> Vec<(PathBuf, i64)> {
-    if blocked(pattern) {
+    if glob::needs_root(pattern) {
         return root::glob(pattern);
     }
     glob(pattern).into_iter().filter_map(|p| changed(&p).map(|t| (p, t))).collect()
@@ -230,7 +230,9 @@ fn builds(c: &Config) -> Vec<Item> {
     let keep = |d: &PathBuf| fs::symlink_metadata(d).map_or(true, |m| m.is_dir()) && !c.keeps(d);
     dirs.retain(keep);
     dirs.into_par_iter()
-        .flat_map(|d| if blocked(&d.join("*")) { root::builds(&d, &c.builds) } else { rules::builds(&d, &c.builds) })
+        .flat_map(|d| {
+            if glob::needs_root(&d.join("*")) { root::builds(&d, &c.builds) } else { rules::builds(&d, &c.builds) }
+        })
         .collect()
 }
 
@@ -261,6 +263,11 @@ fn caches(c: &Config) -> Vec<Item> {
             continue;
         }
         let safe = path.file_name().is_some_and(|n| RULES.known_caches.iter().any(|k| n == k.as_str()));
+        // The services of macOS have dozens there, look after them, and let nobody read many of them.
+        let of_macos = |p: &Path| p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"com.apple."));
+        if !safe && of_macos(&path) {
+            continue;
+        }
         v.push(Item::new(path, Kind::Cache, safe, "program cache", ""));
     }
     v
@@ -446,6 +453,40 @@ mod tests {
             (".cache/uv", Kind::Cache, true),
             (".local/share/mise/installs/node/24.1.0", Kind::Installed, false),
             (".nvm/versions/node/v22.0.0", Kind::Installed, false),
+        ];
+        assert_eq!(names(t.path(), &all(t.path(), "")), expected.map(|(p, k, s)| (p.to_owned(), k, s)));
+    }
+
+    #[test]
+    fn what_programs_leave_on_a_mac() {
+        let t = home(&[
+            ".Trash/old/x",
+            "Library/Android/sdk/ndk/27.0.1/x",
+            "Library/Application Support/Code/Cache/x",
+            "Library/Application Support/Code/User/settings.json",
+            "Library/Application Support/MobileSync/Backup/0001/Manifest.db",
+            "Library/Caches/JetBrains/x",
+            "Library/Caches/com.apple.Music/x",
+            "Library/Caches/com.apple.dt.Xcode/x",
+            "Library/Caches/com.microsoft.VSCode.ShipIt/x",
+            "Library/Caches/pip/x",
+            "Library/Developer/Xcode/Archives/2026-01-01/App.xcarchive/x",
+            "Library/Developer/Xcode/DerivedData/x",
+            "Library/Developer/Xcode/iOS DeviceSupport/26.1/x",
+            "Library/Other/target/x",
+        ]);
+        let expected = [
+            (".Trash/old", Kind::Cache, false),
+            ("Library/Android/sdk/ndk/27.0.1", Kind::Installed, false),
+            ("Library/Application Support/Code/Cache", Kind::Cache, true),
+            ("Library/Application Support/MobileSync/Backup/0001", Kind::Installed, false),
+            ("Library/Caches/JetBrains", Kind::Cache, false),
+            ("Library/Caches/com.apple.dt.Xcode", Kind::Cache, true),
+            ("Library/Caches/com.microsoft.VSCode.ShipIt", Kind::Cache, true),
+            ("Library/Caches/pip", Kind::Cache, true),
+            ("Library/Developer/Xcode/Archives/2026-01-01/App.xcarchive", Kind::Installed, false),
+            ("Library/Developer/Xcode/DerivedData", Kind::Cache, true),
+            ("Library/Developer/Xcode/iOS DeviceSupport/26.1", Kind::Installed, false),
         ];
         assert_eq!(names(t.path(), &all(t.path(), "")), expected.map(|(p, k, s)| (p.to_owned(), k, s)));
     }

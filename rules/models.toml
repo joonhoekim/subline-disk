@@ -9,5 +9,6 @@ restore = "hf download"
 paths = [
     "~/.cache/torch", "~/.cache/whisper", "~/.cache/modelscope", "~/.cache/lm-studio", "~/.lmstudio/models/*/*",
     "~/.ollama/models", "~/.keras", "~/nltk_data", "~/.local/share/nomic.ai/GPT4All",
+    "~/Library/Application Support/nomic.ai/GPT4All",
 ]
 note = "downloaded models; slow to get again"

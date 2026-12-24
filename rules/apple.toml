@@ -1,6 +1,6 @@
-# Swift, Xcode, CocoaPods.
+# Swift, Xcode, CocoaPods, and what macOS keeps of iPhones.
 
-known_caches = ["CocoaPods", "Homebrew", "org.swift.swiftpm"]
+known_caches = ["CocoaPods", "Homebrew", "com.apple.dt.Xcode", "org.carthage.CarthageKit", "org.swift.swiftpm"]
 
 [[build]]
 dirs = ["Pods"]
@@ -20,3 +20,20 @@ restore = "swift build"
 paths = ["~/Library/Developer/Xcode/DerivedData"]
 note = "Xcode builds"
 restore = "xcodebuild"
+
+[[cache]]
+paths = ["~/Library/Developer/Xcode/UserData/Previews", "~/Library/Developer/CoreSimulator/Caches"]
+note = "Xcode previews and simulator caches"
+
+[[installed]]
+paths = ["~/Library/Developer/Xcode/* DeviceSupport/*"]
+note = "debug symbols of one system version of a device"
+restore = "connect the device to Xcode"
+
+[[installed]]
+paths = ["~/Library/Developer/Xcode/Archives/*/*.xcarchive"]
+note = "archived app with its debug symbols; does not come back"
+
+[[installed]]
+paths = ["~/Library/Application Support/MobileSync/Backup/*"]
+note = "backup of an iPhone or iPad; does not come back"

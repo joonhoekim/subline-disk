@@ -3,7 +3,7 @@
 known_caches = ["starship"]
 
 [[cache]]
-paths = ["~/.config/*/CachedExtensionVSIXs"]
+paths = ["~/.config/*/CachedExtensionVSIXs", "~/Library/Application Support/*/CachedExtensionVSIXs"]
 note = "editor extension packages"
 
 [[installed]]

@@ -12,6 +12,8 @@ use crate::{remove, root};
 
 const JOURNAL_KEEP: u64 = 200 << 20;
 const UNNEEDED: &str = "apt:unneeded-packages";
+const BREW: &str = "brew:earlier-versions";
+const SIMULATORS: &str = "xcode:unavailable-simulators";
 const SNAPS: &str = "/var/lib/snapd/snaps";
 const PROFILES: &str = "/nix/var/nix/profiles";
 
@@ -74,6 +76,23 @@ pub fn find(home: &Path) -> Vec<Item> {
             found.push(command(&path, true, &args, false, "earlier revision of a snap; no way back to it"));
         }
     }
+    if installed("brew") {
+        let size = brew_frees();
+        if size > 0 {
+            let note = "earlier versions of Homebrew packages, and old downloads; no way back to them";
+            let mut item = command(BREW, false, &["brew", "cleanup"], false, note);
+            item.size = Some(size);
+            found.push(item);
+        }
+    }
+    let simulators = unavailable_simulators(home);
+    if !simulators.is_empty() {
+        let note = "simulators for a runtime that is gone, with the data of their apps";
+        let mut item = command(SIMULATORS, false, &["xcrun", "simctl", "delete", "unavailable"], false, note);
+        item.size = Some(simulators.iter().map(|s| s.1).sum());
+        item.top = simulators.into_iter().take(12).collect();
+        found.push(item);
+    }
     // Where docker is another name of podman, both would show the same.
     let podman = |p: &str| output(p, &["--version"]).is_some_and(|v| v.contains("podman"));
     if installed("docker") && !podman("docker") {
@@ -86,6 +105,43 @@ pub fn find(home: &Path) -> Vec<Item> {
         nix(home, &mut found);
     }
     found
+}
+
+fn brew_frees() -> u64 {
+    output("brew", &["cleanup", "--dry-run"]).and_then(|t| brew_size(&t)).unwrap_or(0)
+}
+
+/// From `==> This operation would free approximately 1.2GB of disk space.`
+fn brew_size(plan: &str) -> Option<u64> {
+    parse_size(plan.lines().find_map(|l| l.split_once("would free approximately "))?.1)
+}
+
+/// Simulators that Xcode can no longer start and their bytes, the largest first.
+fn unavailable_simulators(home: &Path) -> Vec<(String, u64)> {
+    // Without Xcode, xcrun would open a window that offers to install it.
+    if !home.join("Library/Developer/CoreSimulator/Devices").is_dir() {
+        return vec![];
+    }
+    let list = output("xcrun", &["simctl", "list", "devices", "unavailable", "--json"]).unwrap_or_default();
+    let cancel = AtomicBool::new(false);
+    let size = |(name, path): (String, PathBuf)| {
+        let w = walk::walk(&path, &Progress::default(), &cancel, &|_| Default::default())?;
+        Some((name, w.node.size))
+    };
+    let mut v: Vec<_> = simulators(&list).into_iter().filter_map(size).collect();
+    v.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    v
+}
+
+/// Name and folder of each.
+fn simulators(list: &str) -> Vec<(String, PathBuf)> {
+    let list: serde_json::Value = serde_json::from_str(list).unwrap_or_default();
+    let devices = list["devices"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|v| v.as_array());
+    let device = |d: &serde_json::Value| {
+        let gone = d["isAvailable"] == false;
+        gone.then(|| Some((d["name"].as_str()?.to_owned(), d["dataPath"].as_str()?.into()))).flatten()
+    };
+    devices.flatten().filter_map(device).collect()
 }
 
 /// What a container engine can free, as `docker system df` names it.
@@ -161,6 +217,10 @@ pub fn usage(item: &Item) -> Option<u64> {
         reclaimable(program).into_iter().find(|(w, _)| w == what).map(|(_, size)| size)
     } else if item.path == Path::new(UNNEEDED) {
         Some(unneeded().iter().map(|p| p.1).sum())
+    } else if item.path == Path::new(BREW) {
+        Some(brew_frees())
+    } else if item.path == Path::new(SIMULATORS) {
+        Some(unavailable_simulators(&PathBuf::from(std::env::var_os("HOME")?)).iter().map(|s| s.1).sum())
     } else if item.path.starts_with(SNAPS) && !item.path.exists() {
         Some(0)
     } else if item.path == Path::new("/nix/store") {
@@ -265,7 +325,9 @@ fn nix(home: &Path, found: &mut Vec<Item>) {
 
 /// The path to delete for a root that a build or direnv left: a `result` link, or the `.direnv` folder.
 fn development_root(link: &Path, name: &str, home: &Path) -> Option<PathBuf> {
-    if !link.starts_with(home) && !link.starts_with("/tmp") && !link.starts_with("/var/tmp") {
+    // On macOS these are links into `/private`, which nix follows.
+    let temporary = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"];
+    if !link.starts_with(home) && !temporary.iter().any(|t| link.starts_with(t)) {
         return None;
     }
     let direnv = link.ancestors().find(|a| a.ends_with(".direnv")).map(Path::to_path_buf);
@@ -291,6 +353,20 @@ hello    2.10       42     latest/stable    canonical**  -
 ";
         let old = [("core22", "1122"), ("firefox", "4033")];
         assert_eq!(disabled_snaps(snaps), old.map(|(n, r)| (n.to_owned(), r.to_owned())));
+    }
+
+    #[test]
+    fn answers_of_brew_and_simctl() {
+        let plan = "Would remove: /opt/homebrew/Cellar/jq/1.7 (19 files, 1.3MB)\n\
+            ==> This operation would free approximately 1.2GB of disk space.\n";
+        assert_eq!(brew_size(plan), Some(1_200_000_000));
+        assert_eq!(brew_size(""), None);
+        let list = r#"{"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+            {"name": "iPhone 16", "udid": "A", "isAvailable": false, "dataPath": "/d/A/data"},
+            {"name": "iPhone 17", "udid": "B", "isAvailable": true, "dataPath": "/d/B/data"}
+        ], "com.apple.CoreSimulator.SimRuntime.iOS-26-0": []}}"#;
+        assert_eq!(simulators(list), [("iPhone 16".into(), "/d/A/data".into())]);
+        assert!(simulators("").is_empty());
     }
 
     #[test]

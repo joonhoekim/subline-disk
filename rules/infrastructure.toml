@@ -63,5 +63,8 @@ note = "Vagrant box"
 restore = "vagrant box add"
 
 [[installed]]
-paths = ["~/.local/share/gnome-boxes/images/*", "~/.local/share/libvirt/images/*", "~/VirtualBox VMs/*"]
+paths = [
+    "~/.local/share/gnome-boxes/images/*", "~/.local/share/libvirt/images/*", "~/VirtualBox VMs/*",
+    "~/Parallels/*.pvm", "~/Virtual Machines.localized/*.vmwarevm",
+]
 note = "virtual machine with all that is in it"

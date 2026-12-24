@@ -1,6 +1,7 @@
 //! Paths that running processes hold, and mount points.
 
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -43,19 +44,35 @@ impl Held {
     }
 
     fn from_lsof() -> Self {
-        let own = std::process::id().to_string();
-        let out = Command::new("lsof").args(["-n", "-P", "-w", "-Fpn"]).stderr(Stdio::null()).output();
+        // The one of the system, whatever PATH says. In another locale it writes letters beyond ASCII as `\xed`.
+        let lsof = if cfg!(target_os = "macos") { "/usr/sbin/lsof" } else { "lsof" };
+        let out = Command::new(lsof)
+            .args(["-n", "-P", "-w", "-Fpn"])
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        // It reports failure also when only some processes could not be read.
+        Self::from_fields(&out.map(|o| o.stdout).unwrap_or_default(), &std::process::id().to_string())
+    }
+
+    /// Reads what `lsof -Fpn` prints, without the process `own`.
+    fn from_fields(out: &[u8], own: &str) -> Self {
         let mut held = Self::default();
         let mut skip = false;
-        for line in String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).lines() {
-            if let Some(pid) = line.strip_prefix('p') {
-                skip = pid == own;
-            } else if let Some(path) = line.strip_prefix('n').map(PathBuf::from)
+        for line in out.split(|b| *b == b'\n') {
+            if let Some(pid) = line.strip_prefix(b"p") {
+                skip = pid == own.as_bytes();
+            } else if let Some(path) = line.strip_prefix(b"n").map(unescape_hex)
                 && !skip
                 && real(&path)
             {
                 held.paths.insert(path);
             }
+        }
+        // Some process always holds something. Without an answer nothing can be said to be free.
+        if held.paths.is_empty() {
+            held.roots.insert("/".into());
         }
         held.paths.extend(std::env::current_exe());
         held
@@ -99,12 +116,35 @@ pub fn mounts() -> std::io::Result<Vec<PathBuf>> {
         let text = std::fs::read_to_string("/proc/self/mountinfo")?;
         return Ok(text.lines().filter_map(|l| l.split(' ').nth(4)).map(unescape).collect());
     }
-    let out = Command::new("mount").output()?;
+    let mount = if cfg!(target_os = "macos") { "/sbin/mount" } else { "mount" };
+    let out = Command::new(mount).output()?;
     if !out.status.success() {
         return Err(std::io::Error::other("mount failed"));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.lines().filter_map(|l| Some(l.split_once(" on ")?.1.rsplit_once(" (")?.0.into())).collect())
+    Ok(mounted(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Reads lines such as `/dev/disk3s5 on /Volumes/x (apfs, local)`. Both names may hold ` on ` themselves, so every
+/// reading that gives a path counts.
+fn mounted(text: &str) -> Vec<PathBuf> {
+    let places = text.lines().filter_map(|l| Some(l.rsplit_once(" (")?.0));
+    places.flat_map(|l| l.match_indices(" on /").map(|(i, _)| PathBuf::from(&l[i + 4..]))).collect()
+}
+
+/// lsof writes what it cannot print as `\x` and two digits.
+fn unescape_hex(s: &[u8]) -> PathBuf {
+    let (mut out, mut at) = (vec![], 0);
+    while at < s.len() {
+        let code = s[at..].strip_prefix(b"\\x").and_then(|r| std::str::from_utf8(r.get(..2)?).ok());
+        if let Some(byte) = code.and_then(|c| u8::from_str_radix(c, 16).ok()) {
+            out.push(byte);
+            at += 4;
+        } else {
+            out.push(s[at]);
+            at += 1;
+        }
+    }
+    std::ffi::OsString::from_vec(out).into()
 }
 
 /// The kernel writes blanks, tabs, newlines and backslashes as octal.
@@ -126,10 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_lsof_and_mount() {
+        let held = Held::from_fields(b"p1\nfcwd\nn/own\np2\nn/a/\\xed\\x95\\x9c\nn/a/\xea\xb8\x80\nn/dev/null\n", "1");
+        assert!(held.touches(Path::new("/a/한")) && held.touches(Path::new("/a/글")));
+        assert!(!held.touches(Path::new("/own")));
+        assert!(Held::from_fields(b"", "1").touches(Path::new("/any")), "no answer");
+        let text = "/dev/disk3s5 on /System/Volumes/Data (apfs, local)\n//u@h/a on b on /Volumes/c (d) (smbfs)\n";
+        assert_eq!(mounted(text), [PathBuf::from("/System/Volumes/Data"), "/Volumes/c (d)".into()]);
+    }
+
+    #[test]
     fn sees_the_working_directory_of_another_process() {
         let t = tempfile::tempdir().unwrap();
-        let mut child = Command::new("sleep").arg("30").current_dir(t.path()).spawn().unwrap();
-        let touched = Held::now().touches(&t.path().canonicalize().unwrap());
+        let dir = t.path().join("한글 é 🦀");
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = Command::new("sleep").arg("30").current_dir(&dir).spawn().unwrap();
+        let touched = Held::now().touches(&dir.canonicalize().unwrap());
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(touched);

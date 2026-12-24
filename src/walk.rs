@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::glob::root_may_read;
+
 /// Files below this size are added up in one entry, so that a whole disk fits in memory.
 const SMALL: u64 = 1 << 20;
 
@@ -141,13 +143,14 @@ pub fn walk(
     let name = path.to_string_lossy().into_owned();
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(e) if root_may_read(&e) => {
             let node = as_root(&[path.into()]).remove(path)?;
             return Some(Walked { node: Node { name, ..node }, repos: vec![] });
         }
         Err(_) => return None,
     };
     let w = Walker {
+        base: path,
         dev: meta.dev(),
         seen: std::array::from_fn(|_| Mutex::default()),
         repos: Mutex::default(),
@@ -163,7 +166,11 @@ pub fn walk(
     Some(Walked { node, repos: w.repos.into_inner().unwrap() })
 }
 
+/// The volume of macOS that holds all but the system. Its folders are seen a second time in `/`, where people look.
+const DATA: &str = "/System/Volumes/Data";
+
 struct Walker<'a> {
+    base: &'a Path,
     dev: u64,
     /// Inodes counted already: hard links, and folders that are mounted a second time.
     seen: [Mutex<HashSet<u64>>; 64],
@@ -193,7 +200,7 @@ impl Walker<'_> {
     }
 
     fn dir(&self, path: &Path, name: String, meta: &Metadata) -> Node {
-        if meta.dev() != self.dev || !self.first(meta) {
+        if meta.dev() != self.dev || path == Path::new(DATA) && self.base != path || !self.first(meta) {
             return Node::new(name, Is::Mount, meta);
         }
         let mut node = Node::new(name, Is::Dir, meta);
@@ -203,7 +210,7 @@ impl Walker<'_> {
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) => {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                if root_may_read(&e) {
                     self.denied.lock().unwrap().push(path.into());
                 }
                 node.is = Is::Denied;

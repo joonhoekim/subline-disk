@@ -1,7 +1,9 @@
 //! Colours made from those of the terminal, so that the program looks at home in any theme, light or dark.
 
 use std::cell::Cell;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use ratatui::style::Color;
@@ -115,8 +117,17 @@ fn from_colors(text: Rgb, base: Rgb, [red, gold, blue, mint]: [Rgb; 4]) -> Theme
 const QUESTIONS: &[u8] =
     b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b]4;1;?\x1b\\\x1b]4;3;?\x1b\\\x1b]4;4;?\x1b\\\x1b]4;6;?\x1b\\\x1b[c";
 
+/// On macOS `poll` does not work with `/dev/tty`, only with the terminal's own device, which stdin has open.
+fn tty() -> Option<File> {
+    if cfg!(target_os = "macos") {
+        let stdin = std::io::stdin();
+        return stdin.is_terminal().then(|| stdin.as_fd().try_clone_to_owned().ok()).flatten().map(File::from);
+    }
+    File::options().read(true).write(true).open("/dev/tty").ok()
+}
+
 fn ask() -> Option<Vec<u8>> {
-    let mut tty = std::fs::File::options().read(true).write(true).open("/dev/tty").ok()?;
+    let mut tty = tty()?;
     tty.write_all(QUESTIONS).ok()?;
     let (mut answer, end) = (vec![], Instant::now() + Duration::from_secs(1));
     loop {

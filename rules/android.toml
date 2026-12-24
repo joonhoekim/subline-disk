@@ -12,7 +12,11 @@ paths = ["~/.android/cache", "~/.android/build-cache"]
 note = "Android cache"
 
 [[installed]]
-paths = ["~/Android/Sdk/ndk/*", "~/Android/Sdk/system-images/*", "~/Android/Sdk/platforms/*", "~/Android/Sdk/build-tools/*"]
+paths = [
+    "~/Android/Sdk/ndk/*", "~/Android/Sdk/system-images/*", "~/Android/Sdk/platforms/*", "~/Android/Sdk/build-tools/*",
+    "~/Library/Android/sdk/ndk/*", "~/Library/Android/sdk/system-images/*", "~/Library/Android/sdk/platforms/*",
+    "~/Library/Android/sdk/build-tools/*",
+]
 note = "part of the Android SDK"
 restore = "sdkmanager"
 

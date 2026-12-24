@@ -24,6 +24,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     walk::pool();
     raise_file_limit();
+    leave_the_cloud_alone();
     if args.first().is_some_and(|a| a == root::ARG) {
         return root::serve();
     }
@@ -54,6 +55,21 @@ fn raise_file_limit() {
     let mut limit = getrlimit(Resource::Nofile);
     limit.current = Some(limit.maximum.unwrap_or(u64::MAX).min(10240));
     let _ = setrlimit(Resource::Nofile, limit);
+}
+
+/// Files that only iCloud holds take no space, and looking into their folder must not download them.
+fn leave_the_cloud_alone() {
+    #[cfg(target_os = "macos")]
+    {
+        // From sys/resource.h.
+        const MATERIALIZE_DATALESS_FILES: i32 = 3;
+        const PROCESS: i32 = 0;
+        const OFF: i32 = 1;
+        unsafe extern "C" {
+            safe fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
+        }
+        setiopolicy_np(MATERIALIZE_DATALESS_FILES, PROCESS, OFF);
+    }
 }
 
 fn help() -> &'static str {

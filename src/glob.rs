@@ -1,7 +1,8 @@
 //! Path patterns: `*` matches within one name.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Error, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 
 /// Existing paths that match, sorted.
 pub fn glob(pattern: &Path) -> Vec<PathBuf> {
@@ -19,24 +20,37 @@ pub fn glob(pattern: &Path) -> Vec<PathBuf> {
     bases
 }
 
-/// True when a folder on the way cannot be read, so that only root can answer.
+/// True when a folder on the way cannot be read.
 pub fn blocked(path: &Path) -> bool {
-    let fixed: PathBuf = path.components().take_while(|c| !c.as_os_str().as_encoded_bytes().contains(&b'*')).collect();
-    let denied = |e: std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
-    if fixed == path {
-        fs::symlink_metadata(&fixed).is_err_and(denied)
-    } else {
-        fs::read_dir(&fixed).is_err_and(denied)
-    }
+    refusal(path).is_some()
 }
 
-/// The same test without looking at the disk.
+/// True when a folder on the way cannot be read, but root could.
+pub fn needs_root(path: &Path) -> bool {
+    refusal(path).is_some_and(|e| root_may_read(&e))
+}
+
+/// macOS answers `EPERM` where its privacy settings refuse a program, and refuses root just the same.
+pub fn root_may_read(e: &Error) -> bool {
+    let private = cfg!(target_os = "macos") && e.raw_os_error() == Some(rustix::io::Errno::PERM.raw_os_error());
+    e.kind() == ErrorKind::PermissionDenied && !private
+}
+
+fn refusal(path: &Path) -> Option<Error> {
+    let fixed: PathBuf = path.components().take_while(|c| !c.as_os_str().as_encoded_bytes().contains(&b'*')).collect();
+    let error = if fixed == path { fs::symlink_metadata(&fixed).err() } else { fs::read_dir(&fixed).err() };
+    error.filter(|e| e.kind() == ErrorKind::PermissionDenied)
+}
+
+/// The same test without looking at the disk. On a Mac `Code` and `code` name one folder, so a path to keep may be
+/// written either way.
 pub fn fits(pattern: &Path, path: &Path) -> bool {
+    let text = |c: Component| {
+        let text = c.as_os_str().to_string_lossy().into_owned();
+        if cfg!(target_os = "macos") { text.to_lowercase() } else { text }
+    };
     pattern.components().count() == path.components().count()
-        && pattern
-            .components()
-            .zip(path.components())
-            .all(|(a, b)| matches(&a.as_os_str().to_string_lossy(), &b.as_os_str().to_string_lossy()))
+        && pattern.components().zip(path.components()).all(|(a, b)| matches(&text(a), &text(b)))
 }
 
 /// True when `path` is what the pattern names, or is inside it.
@@ -87,6 +101,7 @@ mod tests {
         assert_eq!(glob(&t.path().join("rel*/out")), [t.path().join("rel-1/out"), t.path().join("rel-2/out")]);
         assert!(fits(Path::new("/a/rel*/out"), Path::new("/a/rel-1/out")));
         assert!(!fits(Path::new("/a/rel*"), Path::new("/a/rel-1/out")));
+        assert_eq!(fits(Path::new("/a/Rel*"), Path::new("/a/rel-1")), cfg!(target_os = "macos"));
         assert!(matches("*-cam", "ubuntu-cam") && !matches("hrel*x", "hrel-0.4"));
     }
 }

@@ -29,6 +29,7 @@ restore = "open the project"
 paths = [
     "~/.local/share/Steam/steamapps/shadercache/*",
     "~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/shadercache/*",
+    "~/Library/Application Support/Steam/steamapps/shadercache/*",
 ]
 note = "shaders of a Steam game"
 restore = "start the game"

@@ -1,7 +1,8 @@
 # Desktop programs, browsers and the system.
 
 known_caches = [
-    "BraveSoftware", "Firefox", "Microsoft Edge", "Mozilla", "chromium", "darktable", "fontconfig", "gegl-0.4",
+    "BraveSoftware", "Firefox", "Microsoft Edge", "Mozilla", "chromium",
+    "com.brave.Browser", "com.google.Chrome", "com.microsoft.VSCode", "com.microsoft.edgemac", "darktable", "fontconfig", "gegl-0.4",
     "google-chrome", "gstreamer-1.0", "librewolf", "mesa_shader_cache", "mesa_shader_cache_db", "microsoft-edge",
     "mozilla", "nvidia", "opera", "qtshadercache-aarch64-little_endian-lp64",
     "qtshadercache-x86_64-little_endian-lp64", "radv_builtin_shaders", "spotify", "thumbnails", "thunderbird",
@@ -9,8 +10,16 @@ known_caches = [
 ]
 
 [[cache]]
-paths = ["~/.config/*/Cache", "~/.config/*/Code Cache", "~/.config/*/GPUCache", "~/.config/*/CachedData"]
+paths = [
+    "~/.config/*/Cache", "~/.config/*/Code Cache", "~/.config/*/GPUCache", "~/.config/*/CachedData",
+    "~/Library/Application Support/*/Cache", "~/Library/Application Support/*/Code Cache",
+    "~/Library/Application Support/*/GPUCache", "~/Library/Application Support/*/CachedData",
+]
 note = "web cache of an app"
+
+[[cache]]
+paths = ["~/Library/Caches/*.ShipIt"]
+note = "update that an app downloaded"
 
 [[cache]]
 paths = ["~/.var/app/*/cache", "~/snap/*/common/.cache"]
@@ -18,11 +27,11 @@ note = "cache of a sandboxed app"
 review = "not every app keeps only copies there"
 
 [[cache]]
-paths = ["~/.local/share/Trash"]
+paths = ["~/.local/share/Trash", "~/.Trash/*"]
 note = "trash"
 review = "it does not come back"
 
 [[cache]]
-paths = ["/var/lib/systemd/coredump", "/var/crash/*.crash"]
+paths = ["/var/lib/systemd/coredump", "/var/crash/*.crash", "~/Library/Logs/DiagnosticReports"]
 note = "memory of a program that crashed"
 review = "needed only to find out why"

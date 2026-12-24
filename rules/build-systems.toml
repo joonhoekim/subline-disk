@@ -13,3 +13,9 @@ dirs = [".pants.d"]
 beside = ["pants.toml"]
 note = "Pants working files"
 restore = "pants"
+
+# Bazel on macOS.
+[[cache]]
+paths = ["/var/tmp/_bazel_*"]
+note = "Bazel outputs"
+restore = "bazel build"
