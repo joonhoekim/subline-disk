@@ -47,6 +47,10 @@ impl Node {
         Self { name, is, size, files: u64::from(is != Is::Dir), changed: meta.mtime(), children: vec![] }
     }
 
+    pub fn has_denied(&self) -> bool {
+        self.is == Is::Denied || self.children.iter().any(Self::has_denied)
+    }
+
     /// Leaves out what lies deeper than `depth`; its size stays in what is above.
     pub fn cut(&mut self, depth: usize) {
         if depth == 0 {

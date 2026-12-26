@@ -17,7 +17,7 @@ use crate::held::Held;
 use crate::model::{Item, Kind, days_since};
 use crate::rules::{self, Place, RULES};
 use crate::walk::{self, Is, Node, Progress};
-use crate::{git, remove, root, system};
+use crate::{git, remove, root, state, system};
 
 pub enum Msg {
     Found(Box<Item>),
@@ -29,11 +29,42 @@ pub enum Msg {
 
 /// Runs a scan in the background; `Done` comes last unless it was cancelled.
 pub fn start(config: Config, before: HashMap<PathBuf, u64>, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
+    start_filtered(config, before, tx, cancel, |_| true);
+}
+
+/// A non-interactive scan. Filter before measuring, which may mean walking a very large tree.
+pub fn collect(config: Config, select: impl Fn(&Item) -> bool + Sync + Send + 'static) -> anyhow::Result<Vec<Item>> {
+    let state = state::State::load(&config.home);
+    let before = state.earlier().map(|d| d.sizes.clone().into_iter().collect()).unwrap_or_default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    start_filtered(config, before, tx, Arc::default(), select);
+    let mut items = vec![];
+    for msg in rx {
+        match msg {
+            Msg::Measured(i) => items.push(*i),
+            Msg::Done => {
+                items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+                return Ok(items);
+            }
+            _ => {}
+        }
+    }
+    anyhow::bail!("scan stopped before completion")
+}
+
+fn start_filtered(
+    config: Config,
+    before: HashMap<PathBuf, u64>,
+    tx: Sender<Msg>,
+    cancel: Arc<AtomicBool>,
+    select: impl Fn(&Item) -> bool + Sync + Send + 'static,
+) {
     std::thread::spawn(move || {
         let held = Held::now();
         let seen = std::sync::Mutex::new(HashSet::new());
         let sources: [fn(&Config) -> Vec<Item>; 6] = [configured, builds, caches, installed, strays, system];
         rayon::scope(|scope| {
+            let select = &select;
             for source in sources {
                 let (tx, held, seen, config, before, cancel) = (tx.clone(), &held, &seen, &config, &before, &cancel);
                 scope.spawn(move |_| {
@@ -44,7 +75,7 @@ pub fn start(config: Config, before: HashMap<PathBuf, u64>, tx: Sender<Msg>, can
                         // A configured path has a note of its own: the generic rules leave it alone.
                         let taken =
                             item.kind != Kind::Extra && config.extra.iter().any(|e| fits(&e.pattern, &item.path));
-                        if taken || !seen.lock().unwrap().insert(item.path.clone()) {
+                        if taken || !seen.lock().unwrap().insert(item.path.clone()) || !select(&item) {
                             return;
                         }
                         // Marking all that is safe must not take along what the configuration leaves to a person.
@@ -119,6 +150,10 @@ fn fill(mut item: Item, cancel: &AtomicBool) -> Option<Item> {
     let copies = item.kind == Kind::Cache && item.safe;
     let warnings: Vec<_> =
         tracked_note(m.tracked).into_iter().chain(m.warnings.into_iter().filter(|_| !copies)).collect();
+    if item.deletes() && m.node.has_denied() {
+        item.warnings.push("could not read the whole tree".into());
+        item.safe = false;
+    }
     item.safe &= warnings.is_empty();
     item.warnings.extend(warnings);
     if item.deletes() {
@@ -140,7 +175,7 @@ fn tracked_note(tracked: Option<usize>) -> Option<String> {
 }
 
 /// The path without links on the way, as the kernel names it.
-fn real(path: &Path) -> PathBuf {
+pub fn real(path: &Path) -> PathBuf {
     let parent = path.parent().and_then(|p| p.canonicalize().ok());
     parent.zip(path.file_name()).map_or_else(|| path.into(), |(p, n)| p.join(n))
 }

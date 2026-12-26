@@ -126,6 +126,28 @@ pub fn remove(
     freed: &dyn Fn(u64),
     cancel: &AtomicBool,
 ) -> Result<()> {
+    prepare(path, expected, allowed, held)?.remove(freed, cancel)
+}
+
+pub struct Target {
+    dir: OwnedFd,
+    name: CString,
+    real: PathBuf,
+    expected: (u64, u64),
+}
+
+impl Target {
+    pub fn remove(self, freed: &dyn Fn(u64), cancel: &AtomicBool) -> Result<()> {
+        let removal =
+            Removal { dev: self.expected.0, freed, cancel, pending: Cell::new(0), told: Cell::new(Instant::now()) };
+        let done = removal.entry(self.dir.as_fd(), &self.name, &self.real, Some(self.expected));
+        removal.tell();
+        done
+    }
+}
+
+/// The preview and the actual removal must pass the same checks.
+pub fn prepare(path: &Path, expected: Option<(u64, u64)>, allowed: &Allowed, held: &Held) -> Result<Target> {
     check(path, allowed)?;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { bail!("{}", path.display()) };
     // The kernel names mounts and open files without links, and a link may lead to a place that is refused.
@@ -147,10 +169,7 @@ pub fn remove(
     if expected != ids(&found) {
         bail!("changed since the scan; scan again");
     }
-    let removal = Removal { dev: expected.0, freed, cancel, pending: Cell::new(0), told: Cell::new(Instant::now()) };
-    let done = removal.entry(dir.as_fd(), &name, &real);
-    removal.tell();
-    done
+    Ok(Target { dir, name, real, expected })
 }
 
 #[allow(clippy::unnecessary_cast, reason = "the types differ between systems")]
@@ -206,7 +225,7 @@ struct Removal<'a> {
 impl Removal<'_> {
     /// Deletes `name` in the open folder `at`. `path` is for messages only: whoever may write to a folder on the
     /// way could put a link there meanwhile, so each step starts from a folder that is already open.
-    fn entry(&self, at: BorrowedFd, name: &CStr, path: &Path) -> Result<()> {
+    fn entry(&self, at: BorrowedFd, name: &CStr, path: &Path, expected: Option<(u64, u64)>) -> Result<()> {
         if self.cancel.load(Relaxed) {
             bail!("stopped; part of it may be gone");
         }
@@ -220,6 +239,9 @@ impl Removal<'_> {
             anyhow::Error::from(io::Error::from(e)).context(format!("{}{hint}", path.display()))
         };
         let stat = statat(at, name, AtFlags::SYMLINK_NOFOLLOW).map_err(fail)?;
+        if expected.is_some_and(|id| id != ids(&stat)) {
+            bail!("changed since the scan; scan again");
+        }
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             unlinkat(at, name, AtFlags::empty()).map_err(fail)?;
             // The space of a hard link comes back with the last name.
@@ -240,7 +262,7 @@ impl Removal<'_> {
             }
         }
         for inside in names {
-            self.entry(dir.as_fd(), &inside, &path.join(OsStr::from_bytes(inside.to_bytes())))?;
+            self.entry(dir.as_fd(), &inside, &path.join(OsStr::from_bytes(inside.to_bytes())), None)?;
         }
         unlinkat(at, name, AtFlags::REMOVEDIR).map_err(fail)?;
         self.add(&stat);

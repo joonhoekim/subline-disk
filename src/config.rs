@@ -128,6 +128,10 @@ impl Config {
         })
     }
 
+    pub fn allowed(&self) -> crate::remove::Allowed {
+        crate::remove::Allowed { home: self.home.clone(), roots: self.projects.clone(), keep: self.keep.clone() }
+    }
+
     /// True for what must stay, and for a folder that holds such a thing.
     pub fn keeps(&self, path: &Path) -> bool {
         self.keep.iter().any(|k| glob::covers(k, path) || glob::reaches_into(k, path))

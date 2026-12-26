@@ -160,7 +160,7 @@ impl App {
         let state = State::load(&config.home);
         let mut app = Self {
             disk: Disk::of(&config.home),
-            history: state.removed(),
+            history: state.removed().unwrap_or_default(),
             state,
             tab: Tab::Clean,
             mode: Mode::Normal,
@@ -309,7 +309,7 @@ impl App {
                 Step::Freed(n) => r.done += n,
                 Step::Removed(path, size) => {
                     self.freed += size;
-                    self.state.record(&path, size);
+                    let _ = self.state.record(&path, size);
                     self.explore.removed(&path);
                     if self.list.get(&path).is_some_and(Item::deletes) {
                         self.list.removed(&path, size);
@@ -321,7 +321,7 @@ impl App {
                 Step::Failed(path, why, size) => {
                     if size > 0 {
                         self.freed += size;
-                        self.state.record(&path, size);
+                        let _ = self.state.record(&path, size);
                         for i in self.list.items.iter_mut().filter(|i| i.path == path) {
                             i.size = i.size.map(|s| s.saturating_sub(size));
                         }
@@ -333,7 +333,7 @@ impl App {
         }
         if end {
             self.mode = Mode::Normal;
-            self.history = self.state.removed();
+            self.history = self.state.removed().unwrap_or_default();
             self.disk = Disk::of(&self.config.home);
             if std::mem::take(&mut self.rescan_after) {
                 let errors = std::mem::take(&mut self.errors);
@@ -712,7 +712,8 @@ impl App {
         let known = self.list.get(&path);
         // Something with a command of its own is freed by that.
         let command = known.is_some_and(|i| !i.deletes());
-        let why = if command { None } else { remove::check(&path, &self.allowed()).err().map(|e| e.to_string()) };
+        let why =
+            if command { None } else { remove::check(&path, &self.config.allowed()).err().map(|e| e.to_string()) };
         let why = why.or_else(|| known.is_some_and(|i| i.in_use).then(|| "a running process uses it".into()));
         if let Some(why) = why {
             self.errors.push(format!("{}: {why}", short(&self.config.home, &path)));
@@ -725,10 +726,6 @@ impl App {
             std::thread::spawn(move || tx.send((p.clone(), scan::risks(&p))));
         }
         self.list.marks.insert(path);
-    }
-
-    fn allowed(&self) -> Allowed {
-        Allowed { home: self.config.home.clone(), roots: self.config.projects.clone(), keep: self.config.keep.clone() }
     }
 
     fn remove_marked(&mut self) {
@@ -750,7 +747,7 @@ impl App {
             at: 0,
             path: PathBuf::new(),
         });
-        let allowed = self.allowed();
+        let allowed = self.config.allowed();
         std::thread::spawn(move || {
             for item in items {
                 if cancel.load(Relaxed) {

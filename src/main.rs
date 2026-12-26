@@ -1,3 +1,4 @@
+mod cli;
 mod config;
 mod git;
 mod glob;
@@ -12,41 +13,52 @@ mod system;
 mod ui;
 mod walk;
 
-use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
-use crate::model::{Item, age, human};
+use crate::model::{age, human};
 
-fn main() -> Result<()> {
-    // Any file name is allowed in an argument.
-    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+fn main() -> Result<ExitCode> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let first = args.first().and_then(|a| a.to_str());
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     walk::pool();
     raise_file_limit();
     leave_the_cloud_alone();
-    if args.first().is_some_and(|a| a == root::ARG) {
-        return root::serve();
+    match first {
+        Some(root::ARG) => root::serve()?,
+        Some("-h" | "--help") => println!("{}", help()),
+        Some("-V" | "--version") => println!("sld {}", env!("CARGO_PKG_VERSION")),
+        Some("-l" | "--list") => {
+            let json = args.get(1).is_some_and(|a| a == "--json");
+            if args.len() != 1 + usize::from(json) {
+                bail!("expected --list [--json]");
+            }
+            list(config()?, json)?;
+        }
+        Some("help" | "list" | "inspect" | "delete" | "history") => return Ok(cli::run(args)),
+        _ if !terminal => return Ok(cli::run(args)),
+        None if args.is_empty() => screen(config()?, None)?,
+        _ if args.len() == 1 && !first.is_some_and(|s| s.starts_with('-')) => {
+            let path = PathBuf::from(&args[0]);
+            let path = path.canonicalize().with_context(|| path.display().to_string())?;
+            screen(config()?, Some(path))?;
+        }
+        _ => bail!("invalid arguments\n\n{}", help()),
     }
-    let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
-    let config = config::Config::load(&home, &home.join(".config/subline-disk/config.toml"))?;
-    match args.first().map(String::as_str) {
-        None => screen(config, None),
-        Some("-l" | "--list") => list(config, args.get(1).is_some_and(|a| a == "--json")),
-        Some("-h" | "--help") => {
-            println!("{}", help());
-            Ok(())
-        }
-        Some("-V" | "--version") => {
-            println!("sld {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Some(path) if !path.starts_with('-') => {
-            let path = PathBuf::from(path).canonicalize().with_context(|| path.to_owned())?;
-            screen(config, Some(path))
-        }
-        Some(other) => bail!("{}: {other}\n\n{}", "unknown option", help()),
-    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn home() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?))
+}
+
+fn config() -> Result<config::Config> {
+    let home = home()?;
+    config::Config::load(&home, &home.join(".config/subline-disk/config.toml"))
 }
 
 /// Deleting holds one open folder for each level it goes down, and macOS allows 256 by default.
@@ -73,7 +85,13 @@ fn leave_the_cloud_alone() {
 }
 
 fn help() -> &'static str {
-    "sld                choose what to delete
+    "sld help           JSON command reference for agents (also the default without a TTY)
+sld list           list cleanup candidates as JSON
+sld inspect PATH   measure a path as JSON
+sld delete PATH    preview deletion as JSON, use --apply TOKEN to commit
+sld history        list past deletions as JSON
+
+sld                choose what to delete
 sld PATH           look at what fills PATH
 sld --list         print the candidates; deletes nothing
 sld --list --json  the same as JSON
@@ -95,12 +113,7 @@ fn screen(config: config::Config, look_at: Option<PathBuf>) -> Result<()> {
 fn list(config: config::Config, json: bool) -> Result<()> {
     use std::io::Write;
     let home = config.home.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let before = state::State::load(&home).earlier().map(|d| d.sizes.clone().into_iter().collect::<HashMap<_, _>>());
-    scan::start(config, before.unwrap_or_default(), tx, Default::default());
-    let mut items: Vec<Item> =
-        rx.into_iter().filter_map(|m| if let scan::Msg::Measured(i) = m { Some(*i) } else { None }).collect();
-    items.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    let mut items = scan::collect(config, |_| true)?;
     if let Some(why) = root::trouble() {
         eprintln!("{why}");
     }

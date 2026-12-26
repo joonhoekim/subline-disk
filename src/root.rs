@@ -58,6 +58,11 @@ pub fn trouble() -> Option<String> {
     TROUBLE.lock().unwrap().take()
 }
 
+/// Agent commands run with the caller's access, even if sudo has cached credentials.
+pub fn disable() {
+    READY.store(2, Relaxed);
+}
+
 /// For requests of a scan: without a password they find nothing, which the screen says by itself.
 fn ask(request: &Request, cancel: &AtomicBool, on: &mut dyn FnMut(Reply)) {
     if !ready() {

@@ -1,7 +1,7 @@
 # subline-disk
 
 A terminal program that shows what fills a disk and deletes what you choose: build outputs, caches, old logs, and
-whatever you find yourself while looking around. The command is `sld`.
+whatever you find yourself while looking around. The command is `sld`. For automation, see [Agent CLI](#agent-cli).
 
 It runs on Linux, on any distribution, and on macOS, in any terminal. It belongs to the Subline family by name only:
 neither the Subline desktop nor subline-terminal is needed.
@@ -25,8 +25,8 @@ neither the Subline desktop nor subline-terminal is needed.
 - **Disk** measures everything and shows it as a map to walk through. Any folder can be marked there too.
 - **History** shows what was deleted and how usage changed from day to day.
 
-Without a configuration it searches home for build outputs and caches. Nothing is deleted before you mark it and
-answer one question.
+Without a configuration it searches home for build outputs and caches. In the terminal UI, mark items and confirm
+before anything is deleted.
 
 ## Install
 
@@ -42,6 +42,55 @@ tools/sandbox.sh
 
 This runs `sld` in a made-up home with builds, caches and old files. Deleting there is real, but everything outside that
 home is read-only. On Linux it needs [bubblewrap](https://github.com/containers/bubblewrap).
+
+## Agent CLI
+
+Run `sld help` for the JSON command reference. With no arguments, `sld` also returns that reference if stdin or stdout
+is not a terminal. The subcommands below work with or without a terminal. They never prompt or call sudo.
+
+```sh
+sld list --safe --kind build --under "$HOME/code" --limit 10
+sld inspect "$HOME/code" --limit 10
+sld history --limit 5
+sld delete "$path"                  # preview a path returned by list
+sld delete "$path" --apply "$token" # permanent removal, using data.token from the preview
+```
+
+Read one JSON object from stdout, including on failure. Branch on the exit status and `error.code`. Messages are for
+diagnostics and may change.
+
+```json
+{"version":1,"command":"list","ok":true,"data":{"items":[],"total":0,"next_offset":null}}
+```
+```json
+{"version":1,"command":"delete","ok":false,"error":{"code":"stale","message":"candidate changed or token invalid, preview again"}}
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | Success, including an empty page or a preview |
+| 1 | Runtime error. A `delete_failed` may be partial. Check `error.freed_bytes` and rescan. |
+| 2 | Invalid arguments |
+| 3 | Deletion refused. Check the candidate and preview again if appropriate. |
+
+`list`, `inspect` and `history` return up to 50 items by default. Pass a positive `--limit N` and use `next_offset` as
+`--offset N` until it is null. Each call reads current data, so pages may shift. Sizes are bytes on disk. Times are
+Unix seconds, with zero for an unknown change time.
+
+- `list` orders candidates by size descending, then path. `--under PATH` filters the configured search to results at or
+  below that path. `--kind` accepts `build`, `cache`, `installed`, `stray`, `extra` or `system`. System probes run only
+  with `--system` or `--kind system` and when enabled in the config. `safe` describes the cleanup rule. `--safe` returns
+  only candidates with `blocked: null`, which also excludes items in use, system commands and paths requiring sudo.
+- `inspect PATH` measures a tree and returns its immediate children, largest first. Descend by calling it again on a
+  child directory. A `Small` row groups files below 1 MiB. `has_denied` flags unreadable directories.
+- `history` reads the deletion log newest first.
+- `delete` accepts one absolute UTF-8 candidate path without line breaks. A preview returns `dry_run: true`, `item` and
+  `token`. Apply only after reviewing the preview. Both calls scan again and check protections. The token compares path,
+  device, inode, kind, newest change time, file count and size. Changes that preserve those values can go undetected.
+  Success returns `dry_run: false`, `path`, `freed_bytes` and whether the deletion was `recorded` in history.
+
+The legacy `sld --list --json` still returns the full array. In the terminal UI, prefix a folder named like a command
+with `./`, for example `sld ./list`.
 
 ## Use
 

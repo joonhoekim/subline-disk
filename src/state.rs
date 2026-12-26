@@ -21,7 +21,7 @@ pub struct Day {
     pub sizes: BTreeMap<PathBuf, u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Removed {
     pub time: i64,
     pub size: u64,
@@ -94,22 +94,24 @@ impl State {
         }
     }
 
-    pub fn record(&self, path: &Path, size: u64) {
+    pub fn record(&self, path: &Path, size: u64) -> std::io::Result<()> {
         let _ = fs::create_dir_all(&self.dir);
-        let file = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("removed.tsv"));
-        if let Ok(mut f) = file {
-            let _ = writeln!(f, "{}\t{size}\t{}", now(), path.display());
-        }
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("removed.tsv"))?;
+        writeln!(file, "{}\t{size}\t{}", now(), path.display())
     }
 
     /// Newest first.
-    pub fn removed(&self) -> Vec<Removed> {
-        let text = fs::read_to_string(self.dir.join("removed.tsv")).unwrap_or_default();
+    pub fn removed(&self) -> std::io::Result<Vec<Removed>> {
+        let text = match fs::read_to_string(self.dir.join("removed.tsv")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
         let parse = |l: &str| {
             let mut f = l.splitn(3, '\t');
             Some(Removed { time: f.next()?.parse().ok()?, size: f.next()?.parse().ok()?, path: f.next()?.into() })
         };
-        text.lines().rev().filter_map(parse).collect()
+        Ok(text.lines().rev().filter_map(parse).collect())
     }
 }
 
@@ -124,10 +126,10 @@ mod tests {
         s.days.push(Day { day: 1, used: 5, sizes: [("/a".into(), 5)].into() });
         s.save_day(7, [("/a".into(), 7)].into());
         s.save_day(8, [("/a".into(), 8)].into());
-        s.record(Path::new("/a\tb"), 3);
+        s.record(Path::new("/a\tb"), 3).unwrap();
         let s = State::load(t.path());
         assert_eq!(s.days.iter().map(|d| d.used).collect::<Vec<_>>(), [5, 8]);
         assert_eq!(s.earlier().unwrap().sizes[Path::new("/a")], 5);
-        assert_eq!(s.removed()[0].path, PathBuf::from("/a\tb"));
+        assert_eq!(s.removed().unwrap()[0].path, PathBuf::from("/a\tb"));
     }
 }
