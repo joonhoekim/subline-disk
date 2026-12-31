@@ -21,6 +21,7 @@ pub enum Hit {
     Key(KeyCode),
     /// A row of the list or the disk view, and its box to mark.
     Row(usize),
+    Drive(usize),
     Mark(usize),
     /// A part of the map, from the folder on screen.
     Tile(PathBuf),

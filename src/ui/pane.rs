@@ -50,7 +50,7 @@ impl App {
     fn pane_mut(&mut self) -> &mut Pane {
         match self.tab {
             Tab::Disk => &mut self.state.panes.disk,
-            Tab::Clean | Tab::History => &mut self.state.panes.clean,
+            Tab::Clean | Tab::History | Tab::Health | Tab::Benchmark => &mut self.state.panes.clean,
         }
     }
 

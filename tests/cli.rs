@@ -32,6 +32,7 @@ fn help_and_errors_never_need_a_terminal() {
     let h = home("unknown = true");
     let dir = h.path();
     assert_eq!(call(dir, &[], 0), call(dir, &["help"], 0));
+    assert_eq!(call(dir, &["benchmarks"], 0)["total"], 0);
     assert_eq!(call(dir, &["list"], 1)["code"], "runtime");
     assert_eq!(call(dir, &["inspect", "missing"], 1)["code"], "runtime");
     for args in [
@@ -44,6 +45,9 @@ fn help_and_errors_never_need_a_terminal() {
         &["list", "--safe", "--safe"],
         &["history", "--offset", "-1"],
         &["history", "--safe"],
+        &["health", "--apply"],
+        &["benchmarks", "--apply"],
+        &["--benchmark"],
         &["inspect", ".", "--limit"],
     ] {
         assert_eq!(call(dir, args, 2)["code"], "usage");

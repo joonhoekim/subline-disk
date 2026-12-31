@@ -102,8 +102,12 @@ pub fn locked() -> bool {
 }
 
 /// Lets sudo ask for the password on the terminal, which the caller has given back.
+pub fn authenticate() -> bool {
+    Command::new("sudo").arg("-v").status().is_ok_and(|s| s.success())
+}
+
 pub fn unlock() -> bool {
-    let ok = Command::new("sudo").arg("-v").status().is_ok_and(|s| s.success());
+    let ok = authenticate();
     READY.store(if ok { 1 } else { 2 }, Relaxed);
     ok
 }

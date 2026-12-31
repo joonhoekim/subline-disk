@@ -75,6 +75,8 @@ fn help() -> Value {
             "list [--under PATH] [--kind KIND] [--safe] [--system] [--limit N] [--offset N]",
             "inspect PATH [--limit N] [--offset N]",
             "history [--limit N] [--offset N]",
+            "health",
+            "benchmarks [--limit N] [--offset N]",
             "delete PATH",
             "delete PATH --apply TOKEN"
         ],
@@ -82,6 +84,8 @@ fn help() -> Value {
         "list":"Largest first. --system includes system probes if configured. --safe selects unblocked candidates.",
         "inspect":"One level with recursive sizes. Small files are grouped.",
         "history":"Newest deletions first.",
+        "health":"Read SMART without sudo and save comparable counters. Check data.problem and each device's status and problem.",
+        "benchmarks":"Saved measurements, newest first. Reading history never runs a benchmark.",
         "delete":"Preview one safe candidate using its absolute path. Only --apply with the preview token deletes permanently.",
         "pagination":"Read data.items and pass data.next_offset to --offset until null. Each call scans again.",
         "default_limit":LIMIT,
@@ -93,6 +97,12 @@ fn help() -> Value {
 fn dispatch(command: &str, args: &[&str]) -> Result<Value> {
     match (command, args) {
         ("help", []) => Ok(help()),
+        ("health", []) => Ok(json!(crate::health::check(&home()?, false, None))),
+        ("benchmarks", args) => {
+            let options = Options::parse(args, false)?;
+            let runs = crate::benchmark::load(&home()?)?;
+            Ok(options.page(&runs, |run| json!(run)))
+        }
         ("list", args) => list(Options::parse(args, true)?),
         ("history", args) => {
             let options = Options::parse(args, false)?;

@@ -7,7 +7,7 @@ It runs on Linux, on any distribution, and on macOS, in any terminal. It belongs
 neither the Subline desktop nor subline-terminal is needed.
 
 ```
-  Clean    Disk    History                                                        228G free of 316G
+  Clean    Disk    History    Health    Benchmark                                 228G free of 316G
  ━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────────────────────────────────
 
  /  Find  s  Largest first  o  Any age  r  Rescan                                    changed    size
@@ -24,6 +24,8 @@ neither the Subline desktop nor subline-terminal is needed.
 - **Clean** lists candidates. *safe* means that nothing is lost for good; *review* means look first.
 - **Disk** measures everything and shows it as a map to walk through. Any folder can be marked there too.
 - **History** shows what was deleted and how usage changed from day to day.
+- **[Health](#drive-health)** checks physical drives, compares error counts and suggests what to do next.
+- **[Benchmark](#benchmark)** measures read and write performance in a folder you choose.
 
 Without a configuration it searches home for build outputs and caches. In the terminal UI, mark items and confirm
 before anything is deleted.
@@ -33,6 +35,117 @@ before anything is deleted.
 ```sh
 cargo install --path .
 ```
+
+For drive health, install [smartmontools](https://www.smartmontools.org/) with JSON support and put
+`smartctl` on your PATH. Benchmarking uses [fio](https://fio.readthedocs.io/en/latest/fio_doc.html)
+(Flexible I/O Tester) 3 or later. Both tools are optional.
+
+If a tool is missing, its tab shows the install command for Debian and Ubuntu, Arch, Fedora or
+macOS with Homebrew. Run it in another terminal, then press `r` in Health or `Enter` in Benchmark
+to check again. Restart `sld` if your PATH changed.
+
+On NixOS, press `n` in the affected tab to use `nix shell` for this session. Nix may download
+packages to its store. Your profile and system configuration stay unchanged. Press `Esc` to cancel
+while Nix is preparing the tool. Health repeats the check without sudo when `smartctl` is ready.
+Benchmark waits for you to review and confirm the test. JSON commands never start Nix or install packages.
+
+## Drive health
+
+Open `sld --health` to check drives without scanning folders, or press `4` in the terminal UI. The first row,
+**ALL**, shows a health summary, warnings and the mounted filesystems of all drives. It adds up physical
+capacity only when every drive reports a size. Temperature and wear belong to individual drives.
+Select a drive with the arrow keys, `j` and `k`, or a click. Press `a` in Health to return to **ALL**.
+Use Page Up, Page Down or the mouse wheel to scroll the details.
+Press `r` to repeat the check with your own permissions. If access is denied, press
+`S` to use sudo for one check. The terminal UI stays under your account. Both discovery and individual reads
+use `smartctl`. No self-test, benchmark or configuration change is requested.
+
+The table compares drive capacity, temperature, estimated wear and health. A dash means the value is unknown.
+The Health tab uses decimal GB and TB. The selected drive also shows binary GiB or TiB.
+
+Select an individual drive to switch between three views.
+
+| Key | View | Contents |
+| --- | --- | --- |
+| `s` | Summary | Firmware, interface, features, observed temperatures, lifetime transfers and advice where available |
+| `t` | Trends | Temperature, wear, lifetime transfers and error counts across recorded checks |
+| `i` | Attributes | ATA normalized values, thresholds and raw readings, or NVMe health log fields |
+
+Attributes explains each recognized field below its reading. For example, it compares remaining NVMe
+spare capacity with the drive's warning threshold and decodes active critical warnings. For ATA, the
+threshold applies to the normalized value. Check the manufacturer's documentation when the raw
+value uses a model-specific encoding.
+When comparable readings exist, the page also shows increases and unchanged nonzero counts for
+media errors, pending sectors, reallocated sectors and offline uncorrectable sectors.
+
+The graphs show one bar per check, oldest first. Gaps marked `×` indicate missing values. Time between
+checks can vary. The minimum and maximum refer to the samples shown. Each
+[NVMe data unit](https://manpages.debian.org/unstable/libnvme-dev/nvme_smart_log.2.en.html) represents
+512,000 bytes. A zero read or write count means the total is unavailable. Attributes keeps the raw zero.
+Vendor-specific ATA counters without known units are left as reported.
+
+On Linux, **Mounted at** shows one visible mount per filesystem that can be traced directly to the drive
+or its partitions. A bind mount can represent the whole filesystem. Usage is the share of filesystem space
+in use. **Reserved** shows free space unavailable to ordinary users when present. The percentage uses total
+space, so it can differ from tools that exclude reserved blocks from the denominator.
+Unmounted partitions and storage behind layers such as LVM or encryption may have no usage figures.
+
+| Status | What it means |
+| --- | --- |
+| SMART passed | The drive reported a passing assessment or a clear NVMe warning field. Keep regular backups. |
+| Attention | Check the findings, such as unreadable sectors, media errors or exhausted estimated write endurance. |
+| Critical | The drive reported a failure, a threshold breach or an NVMe critical warning. Back up important data now. |
+| SMART unavailable | There is no reliable verdict. Check the reason, such as permissions, standby or unsupported hardware. |
+
+Measurements depend on the drive and its connection. Endurance used is the manufacturer's estimate and can
+exceed 100%. It cannot predict a failure date. Linux can also show NVMe temperature and PCIe link details from
+sysfs, even when SMART access is denied. The I/O pressure reading covers the whole system. It measures the
+share of time when at least one task was waiting for I/O, averaged over a minute.
+
+Each successful check keeps up to 90 samples of temperature, lifetime transfers, wear and errors under
+`~/.local/state/subline-disk/health/`. A hash of the model and serial number identifies the drive even if its
+device path changes. The serial number itself is omitted from files and reports. Drives without a usable
+identity or counters skip comparison. A failed read leaves the previous sample intact.
+
+Checks run on demand. For periodic samples, run `sld health` from your scheduler under the same account with
+access to the devices. Save its JSON output if you want a longer history.
+
+## Benchmark
+
+Open `sld --benchmark [DIRECTORY]` or press `5`. The default target is the current directory. You can
+use a writable folder on an external drive. Opening the tab does not start a test.
+
+| Key | Action |
+| --- | --- |
+| `f` | Enter an existing directory. Relative paths and `~/` work. |
+| `p` | Switch between Quick, Standard and Custom. |
+| `-` and `+` | Change the file size from 64 MiB to 4 GiB in steps of four. |
+| `[` and `]` | Choose one to five passes. Changing either setting selects Custom. |
+| `Enter`, then `y` | Review the folder, file size and write volume, then confirm. |
+| `Esc` | Cancel a pending or running test. |
+| `u` | Switch between MB/s, IOPS and mean latency in microseconds. |
+| `h` | Browse saved results with the arrow keys. Press `h` again to return. |
+
+| Profile | File | Passes | Queue depths, sequential / random | Test writes |
+| --- | --- | --- | --- | --- |
+| Quick | 64 MiB | 1 | 1 / 1 | 80 MiB |
+| Standard | 1 GiB | 3 | 1 and 8 / 1 and 32 | 6,240 MiB |
+| Custom | 64–4,096 MiB | 1–5 | 1 and 8 / 1 and 32 | Shown before confirmation |
+
+The test uses one private temporary file, with at least 256 MiB of extra free space required. Each pass
+starts with a full sequential write. Each sequential job transfers the file size in 1 MiB blocks. Each
+random job transfers 16 MiB in 4 KiB blocks over the same file. Each queue depth runs writes and reads
+separately, with one worker thread. Results are arithmetic means across complete passes. The displayed
+write volume counts test data. Actual device writes can differ. Tests can slow other work and add SSD wear.
+
+fio uses direct I/O with `libaio` on Linux or `posixaio` on macOS. Unsupported filesystems or engines may
+reject a test. The temporary file is removed on completion, cancellation or a reported failure. Only complete
+tests enter the history in `~/.local/state/subline-disk/benchmarks.json`, which keeps the last 50 runs.
+
+Comparisons require the same resolved directory, device identifier, profile, size, pass count and fio version.
+On Linux a readable controller temperature sensor can supply a sampled peak. A throughput drop of at least
+20% prompts a recheck. If the observed peak also rose by 5°C or more, the advice suggests repeating the test
+after cooling. These observations alone cannot establish thermal throttling.
 
 ## Try it safely
 
@@ -52,6 +165,8 @@ is not a terminal. The subcommands below work with or without a terminal. They n
 sld list --safe --kind build --under "$HOME/code" --limit 10
 sld inspect "$HOME/code" --limit 10
 sld history --limit 5
+sld health
+sld benchmarks --limit 5
 sld delete "$path"                  # preview a path returned by list
 sld delete "$path" --apply "$token" # permanent removal, using data.token from the preview
 ```
@@ -73,7 +188,7 @@ diagnostics and may change.
 | 2 | Invalid arguments |
 | 3 | Deletion refused. Check the candidate and preview again if appropriate. |
 
-`list`, `inspect` and `history` return up to 50 items by default. Pass a positive `--limit N` and use `next_offset` as
+`list`, `inspect`, `history` and `benchmarks` return up to 50 items by default. Pass a positive `--limit N` and use `next_offset` as
 `--offset N` until it is null. Each call reads current data, so pages may shift. Sizes are bytes on disk. Times are
 Unix seconds, with zero for an unknown change time.
 
@@ -84,6 +199,15 @@ Unix seconds, with zero for an unknown change time.
 - `inspect PATH` measures a tree and returns its immediate children, largest first. Descend by calling it again on a
   child directory. A `Small` row groups files below 1 MiB. `has_denied` flags unreadable directories.
 - `history` reads the deletion log newest first.
+- `benchmarks` reads saved results newest first without running fio. Measurements include `bytes_per_sec`,
+  `iops` and `latency_us`. `peak_temperature_c` is null when a temperature could not be observed.
+- `health` returns `checked_at` in Unix seconds, `devices`, `io_stall_percent_60s` and a possible discovery
+  `problem`. A successful command can report failing or inaccessible drives. Check each device's `status`
+  (`passed`, `attention`, `critical` or `unavailable`), `problem`, `advice`, `previous` and `history_problem`.
+  `capacity_bytes` is the drive size. Each entry in `filesystems` includes `mount`, `used_bytes`,
+  `available_bytes` and `total_bytes`. An empty array means no usage data was available.
+  `history` lists the available samples oldest first. `attributes` contains the reported SMART fields.
+  Missing measurements are null. This command never asks for privileges.
 - `delete` accepts one absolute UTF-8 candidate path without line breaks. A preview returns `dry_run: true`, `item` and
   `token`. Apply only after reviewing the preview. Both calls scan again and check protections. The token compares path,
   device, inode, kind, newest change time, file count and size. Changes that preserve those values can go undetected.
@@ -97,6 +221,8 @@ with `./`, for example `sld ./list`.
 ```sh
 sld                  # choose what to delete
 sld PATH             # look at what fills PATH
+sld --health         # open the Health tab directly
+sld --benchmark DIR  # choose a benchmark folder and review settings
 sld --list [--json]  # print the candidates; deletes nothing
 ```
 

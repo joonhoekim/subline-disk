@@ -1,7 +1,10 @@
+mod benchmark;
 mod cli;
+mod command;
 mod config;
 mod git;
 mod glob;
+mod health;
 mod held;
 mod model;
 mod remove;
@@ -10,6 +13,7 @@ mod rules;
 mod scan;
 mod state;
 mod system;
+mod tools;
 mod ui;
 mod walk;
 
@@ -39,13 +43,24 @@ fn main() -> Result<ExitCode> {
             }
             list(config()?, json)?;
         }
-        Some("help" | "list" | "inspect" | "delete" | "history") => return Ok(cli::run(args)),
+        Some("help" | "list" | "inspect" | "delete" | "history" | "health" | "benchmarks") => {
+            return Ok(cli::run(args));
+        }
         _ if !terminal => return Ok(cli::run(args)),
-        None if args.is_empty() => screen(config()?, None)?,
+        Some("--health") if args.len() == 1 => screen(config()?, ui::Start::Health)?,
+        Some("--benchmark") if args.len() <= 2 => {
+            let dir = args.get(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let target = dir.canonicalize().with_context(|| dir.display().to_string())?;
+            if !target.is_dir() {
+                bail!("Choose a directory for the benchmark.");
+            }
+            screen(config()?, ui::Start::Benchmark(target))?;
+        }
+        None if args.is_empty() => screen(config()?, ui::Start::Clean)?,
         _ if args.len() == 1 && !first.is_some_and(|s| s.starts_with('-')) => {
             let path = PathBuf::from(&args[0]);
             let path = path.canonicalize().with_context(|| path.display().to_string())?;
-            screen(config()?, Some(path))?;
+            screen(config()?, ui::Start::Disk(path))?;
         }
         _ => bail!("invalid arguments\n\n{}", help()),
     }
@@ -90,9 +105,13 @@ sld list           list cleanup candidates as JSON
 sld inspect PATH   measure a path as JSON
 sld delete PATH    preview deletion as JSON, use --apply TOKEN to commit
 sld history        list past deletions as JSON
+sld health         check drive health and compare readings as JSON
+sld benchmarks     show saved benchmark results as JSON
 
 sld                choose what to delete
 sld PATH           look at what fills PATH
+sld --health       open drive health without scanning folders
+sld --benchmark [DIR]  choose a file benchmark in DIR, default is the current directory
 sld --list         print the candidates; deletes nothing
 sld --list --json  the same as JSON
 
@@ -100,9 +119,9 @@ Configuration: ~/.config/subline-disk/config.toml
 History:       ~/.local/state/subline-disk/"
 }
 
-fn screen(config: config::Config, look_at: Option<PathBuf>) -> Result<()> {
+fn screen(config: config::Config, start: ui::Start) -> Result<()> {
     let home = config.home.clone();
-    let freed = ratatui::run(|terminal| ui::App::new(config, look_at).run(terminal))?;
+    let freed = ratatui::run(|terminal| ui::App::new(config, start).run(terminal))?;
     if freed > 0 {
         let free = human(ui::Disk::of(&home).free);
         println!("{} freed, {free} free now", human(freed));
