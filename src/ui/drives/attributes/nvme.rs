@@ -35,7 +35,7 @@ pub(super) fn describe(reading: &Reading, a: &Attribute) -> Option<String> {
         "available_spare_threshold" => match (reading.spare_percent, number) {
             (Some(n @ 0..=100), Some(limit @ 0..=100)) => {
                 let state = if n < limit { "below" } else { "at or above" };
-                format!("The drive warns when spare capacity drops below {limit}%. It is now {state} that limit.")
+                format!("Warns below {limit}% spare. Now {state} that limit.")
             }
             (current, limit) => spare(current, limit),
         },
@@ -47,7 +47,7 @@ pub(super) fn describe(reading: &Reading, a: &Attribute) -> Option<String> {
         "power_cycles" => total("power cycle", "recorded by the controller"),
         "power_on_hours" => total("hour", "of powered operation"),
         "unsafe_shutdowns" => total("shutdown", "without prior notification"),
-        "media_errors" => total("unrecovered media or data integrity error", "detected"),
+        "media_errors" => total("unrecovered media or integrity error", "detected"),
         "num_err_log_entries" => total("record", "added to the controller error log"),
         "warning_temp_time" => total("minute", "reported in the warning range below critical"),
         "critical_comp_time" => total("minute", "reported at or above the critical temperature"),
@@ -59,7 +59,7 @@ fn spare(available: Option<u64>, threshold: Option<u64>) -> String {
     match (available.filter(|n| *n <= 100), threshold.filter(|n| *n <= 100)) {
         (Some(n), Some(limit)) => {
             let relation = super::relation(n, limit);
-            format!("{n}% of spare capacity remains, {relation} the {limit}% warning threshold.")
+            format!("{n}% spare capacity, {relation} the {limit}% warning threshold.")
         }
         (Some(n), None) => format!("{n}% of spare capacity remains. Warning threshold unavailable."),
         (None, Some(limit)) => {
@@ -76,7 +76,7 @@ fn transferred(direction: &str, raw: &str) -> String {
         Ok(n) => {
             let amount = u64::try_from(n).ok().and_then(|n| n.checked_mul(512_000));
             let units = amount.map_or_else(|| "Data".into(), |bytes| format!("About {}", size(bytes)));
-            format!("{units} {direction} by the host. Raw counts 512,000-byte units rounded up.")
+            format!("{units} {direction} in 512,000-byte units, rounded up.")
         }
     }
 }

@@ -1,11 +1,65 @@
 //! Mouse and keyboard commands for the current tab and modal dialogs.
 use super::*;
 
+pub(super) enum Response {
+    Quit,
+    Redraw,
+    Motion(bool),
+}
+
 impl App {
-    /// Returns true to quit.
-    pub(super) fn mouse(&mut self, m: MouseEvent) -> bool {
+    pub(super) fn input(&mut self, event: Event) -> Response {
+        match event {
+            Event::Mouse(m) => return self.mouse(m),
+            Event::Paste(text) => {
+                self.clear_pointer();
+                match self.mode {
+                    Mode::Search => self.list.query.insert_clipped(&text, 4096),
+                    Mode::Normal if self.tab == Tab::Benchmark => self.bench.paste(&text),
+                    _ => {}
+                }
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if self.key(key) {
+                    return Response::Quit;
+                }
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(_) | Event::Resize(..) | Event::FocusLost => self.clear_pointer(),
+            _ => {}
+        }
+        Response::Redraw
+    }
+
+    pub(super) fn clear_pointer(&mut self) {
+        self.release();
+        self.mouse = None;
+        self.feedback = feedback::Feedback::default();
+    }
+
+    // The same shortcut can be active in two different dialogs.
+    pub(super) fn input_mode(&self) -> (std::mem::Discriminant<Mode>, bool, bool) {
+        (std::mem::discriminant(&self.mode), self.bench.modal(), self.bench.running())
+    }
+
+    pub(super) fn mouse(&mut self, m: MouseEvent) -> Response {
         let at = Position::new(m.column, m.row);
         self.mouse = Some(at);
+        let changed = self.feedback.handle(&self.targets, m) || self.drag.is_some();
+        let mode = self.input_mode();
+        if self.dispatch_mouse(m, at) {
+            return Response::Quit;
+        }
+        if mode != self.input_mode() {
+            self.clear_pointer();
+        }
+        match m.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => Response::Motion(changed),
+            _ => Response::Redraw,
+        }
+    }
+
+    fn dispatch_mouse(&mut self, m: MouseEvent, at: Position) -> bool {
         match m.kind {
             MouseEventKind::ScrollDown => self.wheel(3),
             MouseEventKind::ScrollUp => self.wheel(-3),
@@ -37,8 +91,12 @@ impl App {
     }
 
     /// What the mouse is on, unless it drags something.
-    pub(super) fn hovered(&self) -> Option<(Rect, Hit)> {
+    fn pointer_target(&self) -> Option<(Rect, Hit)> {
         self.mouse.filter(|_| self.drag.is_none()).and_then(|at| self.targets.at(at))
+    }
+
+    pub(super) fn hovered(&self) -> Option<(Rect, Hit)> {
+        self.pointer_target().filter(|hit| self.feedback.is_on(hit))
     }
 
     pub(super) fn wheel(&mut self, by: isize) {
@@ -49,10 +107,13 @@ impl App {
                 Tab::Clean => self.view.wheel(by),
                 Tab::Disk => self.disk_view.wheel(by),
                 Tab::History => self.history_scroll = self.history_scroll.saturating_add_signed(by),
-                Tab::Health if matches!(self.hovered(), Some((_, Hit::Drive(_)))) => {
-                    self.select_drive(self.drive_row.saturating_add_signed(by.signum()));
+                Tab::Health
+                    if self.health_flow.list.overflows()
+                        && matches!(self.pointer_target(), Some((_, Hit::Drive(_)))) =>
+                {
+                    self.health_flow.list.scroll(by.signum() as i32);
                 }
-                Tab::Health => self.health_scroll = self.health_scroll.saturating_add_signed(by),
+                Tab::Health => self.health_scroll = self.health_flow.scroll(self.health_scroll, by),
                 Tab::Benchmark => self.bench.wheel(by),
             },
         }
@@ -66,8 +127,12 @@ impl App {
         let last = self.clicked.take();
         let twice = |hit: &Hit| last.as_ref().is_some_and(|(when, h)| h == hit && when.elapsed() < DOUBLE_CLICK);
         match hit {
-            Hit::Key(code) => return self.key(code.into()),
-            Hit::Drive(n) => self.select_drive(n),
+            Hit::Key(code) => return self.dispatch_key(code.into()),
+            Hit::Drive(n) => {
+                self.select_drive(n);
+                self.health_flow.list.hold();
+            }
+            Hit::Section(n, section) => self.health_flow.toggle(n, section, self.health_scroll),
             Hit::Row(n) => {
                 self.select(n);
                 let group = match self.list.current(&self.config.home) {
@@ -119,6 +184,11 @@ impl App {
 
     /// Returns true to quit.
     pub(super) fn key(&mut self, key: KeyEvent) -> bool {
+        self.clear_pointer();
+        self.dispatch_key(key)
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if self.bench.running() {
                 self.bench.cancel();
@@ -139,11 +209,9 @@ impl App {
                     self.list.query.clear();
                     self.mode = Mode::Normal;
                 }
-                KeyCode::Backspace => {
-                    self.list.query.pop();
+                _ => {
+                    let _ = self.list.query.key(&key);
                 }
-                KeyCode::Char(c) => self.list.query.push(c),
-                _ => {}
             },
             Mode::Confirm { scroll } => match key.code {
                 KeyCode::Char('y') => {
@@ -168,6 +236,7 @@ impl App {
                     r.cancel.store(true, Relaxed);
                 }
             }
+            Mode::Normal if self.tab == Tab::Benchmark && self.bench.modal() => self.bench.key(key),
             Mode::Normal => return self.normal_key(key.code),
         }
         false
@@ -202,20 +271,20 @@ impl App {
                     self.unlock = Some(Unlock::Check);
                 }
                 KeyCode::Char('a') => self.select_drive(0),
-                KeyCode::Char(c @ ('s' | 't' | 'i')) if self.drive_row > 0 => {
-                    self.health_view = match c {
-                        't' => drives::View::Trends,
-                        'i' => drives::View::Attributes,
-                        _ => drives::View::Summary,
-                    };
-                    self.health_scroll = 0;
-                }
                 KeyCode::Up | KeyCode::Char('k') => self.select_drive(self.drive_row.saturating_sub(1)),
                 KeyCode::Down | KeyCode::Char('j') => self.select_drive(self.drive_row + 1),
-                KeyCode::PageDown => self.health_scroll += self.health_page,
-                KeyCode::PageUp => self.health_scroll = self.health_scroll.saturating_sub(self.health_page),
-                KeyCode::Char('G') | KeyCode::End => self.health_scroll = u16::MAX.into(),
-                _ => self.health_scroll = scrolled(self.health_scroll, code),
+                KeyCode::PageDown | KeyCode::PageUp => {
+                    self.health_scroll = self.health_flow.page(self.health_scroll, code == KeyCode::PageDown);
+                }
+                KeyCode::Left => self.health_scroll = self.health_flow.scroll(self.health_scroll, -1),
+                KeyCode::Right => self.health_scroll = self.health_flow.scroll(self.health_scroll, 1),
+                KeyCode::Home | KeyCode::End | KeyCode::Char('g' | 'G') => {
+                    self.health_flow.unfocus();
+                    self.health_scroll =
+                        if matches!(code, KeyCode::Home | KeyCode::Char('g')) { 0 } else { self.health_flow.len() };
+                }
+                KeyCode::Char(c) => self.health_flow.key(c, self.drive_row, self.health_scroll),
+                _ => {}
             },
             KeyCode::Char('S') if root::locked() => self.unlock = Some(Unlock::Scan),
             KeyCode::Char('d') | KeyCode::Delete => self.ask(),
@@ -236,10 +305,9 @@ impl App {
 
     pub(super) fn select_drive(&mut self, index: usize) {
         let last = self.health.as_ref().map_or(0, |h| h.devices.len());
+        self.health_flow.list.follow();
         self.drive_row = index.min(last);
-        if self.drive_row == 0 {
-            self.health_view = drives::View::Summary;
-        }
+        self.health_flow.unfocus();
         self.health_scroll = 0;
     }
 

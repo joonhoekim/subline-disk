@@ -98,7 +98,9 @@ impl App {
                     ("→ ←", "look inside, go back; fold a group"),
                     ("1–5  Tab", "Clean, Disk, History, Health, Benchmark"),
                     ("↑ ↓  PgUp/Dn", "Health: choose a drive, scroll details, a for ALL"),
-                    ("s t i", "Health summary, trends and SMART attributes"),
+                    ("s t i", "Health: jump to summary, trends or attributes"),
+                    ("[ ]  Space", "Health: previous/next section, fold or expand"),
+                    ("← →", "Health: scroll one line up or down"),
                     ("n", "NixOS only, load a missing tool for this session"),
                     ("f p u h", "Benchmark folder, profile, unit and history"),
                     ("- +  [ ]", "Benchmark file size and number of passes"),
@@ -146,7 +148,9 @@ impl App {
                 }
                 lines.push(Line::from((*title).to_owned().fg(p.mint).bold()));
                 let key = |(k, what): &(&str, &'static str)| {
-                    Line::from(vec![left(k, 12).fg(p.blue).bold(), Span::from(*what)])
+                    let cap = controls::keycap(k);
+                    let gap = " ".repeat(14usize.saturating_sub(cap.width()));
+                    Line::from(vec![cap, gap.into(), Span::from(*what)])
                 };
                 lines.extend(keys.iter().map(key));
             }

@@ -51,36 +51,47 @@ Benchmark waits for you to review and confirm the test. JSON commands never star
 
 ## Drive health
 
-Open `sld --health` to check drives without scanning folders, or press `4` in the terminal UI. The first row,
-**ALL**, shows a health summary, warnings and the mounted filesystems of all drives. It adds up physical
-capacity only when every drive reports a size. Temperature and wear belong to individual drives.
-Select a drive with the arrow keys, `j` and `k`, or a click. Press `a` in Health to return to **ALL**.
-Use Page Up, Page Down or the mouse wheel to scroll the details.
+Open `sld --health` to check drives without scanning folders, or press `4` in the terminal UI.
 Press `r` to repeat the check with your own permissions. If access is denied, press
 `S` to use sudo for one check. The terminal UI stays under your account. Both discovery and individual reads
 use `smartctl`. No self-test, benchmark or configuration change is requested.
 
-The table compares drive capacity, temperature, estimated wear and health. A dash means the value is unknown.
-The Health tab uses decimal GB and TB. The selected drive also shows binary GiB or TiB.
+The drive list stays at the top and compares capacity, temperature, estimated wear and health.
+A dash means the value is unknown. **ALL** shows total physical capacity only when every drive reports
+a size. Health uses decimal GB and TB. Each drive's summary also shows binary GiB or TiB.
 
-Select an individual drive to switch between three views.
+With **ALL** selected, scroll from the overview of drive health, warnings and mounted filesystems
+through each drive's **Summary**, **Trends** and **Attributes**. Select a drive with the up and down
+arrows, `j` and `k`, or a click to see only its three sections. Press `a` to return to **ALL**.
 
-| Key | View | Contents |
+When the drive list is too long to fit, use the wheel over the list to browse without changing
+the selected drive. Scroll the report with the wheel over it or with Page Up and Page Down. Press Left or Right to scroll one line at a
+time. Home and End go to the top and bottom. Press `[` or `]` to jump to the previous or next section.
+Click a heading to collapse or expand that section, or press Space for the current section.
+The shortcuts below expand the requested section and jump to it on the current drive. From the
+overview, they take you to the first drive.
+
+| Key | Section | Contents |
 | --- | --- | --- |
 | `s` | Summary | Firmware, interface, features, observed temperatures, lifetime transfers and advice where available |
 | `t` | Trends | Temperature, wear, lifetime transfers and error counts across recorded checks |
 | `i` | Attributes | ATA normalized values, thresholds and raw readings, or NVMe health log fields |
 
-Attributes explains each recognized field below its reading. For example, it compares remaining NVMe
-spare capacity with the drive's warning threshold and decodes active critical warnings. For ATA, the
-threshold applies to the normalized value. Check the manufacturer's documentation when the raw
-value uses a model-specific encoding.
+**Attributes** shows each reading alongside its meaning when space allows. For example, it compares
+remaining NVMe spare capacity with the drive's warning threshold and decodes active critical warnings.
+For ATA, the threshold applies to the normalized value. Check the manufacturer's documentation when
+the raw value uses a model-specific encoding.
 When comparable readings exist, the page also shows increases and unchanged nonzero counts for
 media errors, pending sectors, reallocated sectors and offline uncorrectable sectors.
 
-The graphs show one bar per check, oldest first. Gaps marked `×` indicate missing values. Time between
-checks can vary. The minimum and maximum refer to the samples shown. Each
-[NVMe data unit](https://manpages.debian.org/unstable/libnvme-dev/nvme_smart_log.2.en.html) represents
+**Trends** lists the latest, minimum and maximum readings for the visible checks. Each graph has one
+bar per check, oldest first. Gaps marked `×` indicate missing values. Time between checks can vary.
+
+As you scroll, the drive name and section title stay visible along with the table's column headings
+when space allows. As the window narrows, explanations can wrap and graphs move below the readings.
+Very narrow windows stack the fields vertically.
+
+Each [NVMe data unit](https://manpages.debian.org/unstable/libnvme-dev/nvme_smart_log.2.en.html) represents
 512,000 bytes. A zero read or write count means the total is unavailable. Attributes keeps the raw zero.
 Vendor-specific ATA counters without known units are left as reported.
 
@@ -235,10 +246,16 @@ Everything on the screen can be clicked: a box or a right click marks, a double 
 With the keyboard, `space` marks, `a` marks all that is safe, `d` deletes, `→` looks inside, and `?` shows all keys. To
 select text with the mouse, hold `Shift` in most terminals.
 
+In Clean's search field and Benchmark's folder field, use the arrow keys, Home and End to move the
+cursor. Backspace and Delete remove one character at a time. Ctrl+U clears the field. Bracketed
+pastes only enter text in an active field.
+
 The pane with details is as wide as you drag its border, and `p` hides it. Clean and Disk each keep their own width. A
 double click on the border gives the usual width again.
 
-The colours are made from those of the terminal, so that a light theme works as well as a dark one.
+The interface follows the terminal's colours, including light backgrounds. If the terminal doesn't
+report them, true-colour terminals use the dark Subline workbench palette and others use ANSI colours.
+Set `SLD_THEME=default` to choose the workbench palette or `SLD_THEME=ansi` to use ANSI colours directly.
 
 ## What it finds
 

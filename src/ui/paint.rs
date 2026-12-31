@@ -9,8 +9,11 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::widgets::{Block, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use super::{controls, overlay::ClearOverlay};
 
 use super::theme;
 
@@ -22,6 +25,7 @@ pub enum Hit {
     /// A row of the list or the disk view, and its box to mark.
     Row(usize),
     Drive(usize),
+    Section(usize, super::drives::Section),
     Mark(usize),
     /// A part of the map, from the folder on screen.
     Tile(PathBuf),
@@ -47,6 +51,10 @@ impl Targets {
 
     pub fn at(&self, p: Position) -> Option<(Rect, Hit)> {
         self.0.borrow().iter().rev().find(|(r, _)| r.contains(p)).cloned()
+    }
+
+    pub fn regions(&self) -> std::cell::Ref<'_, [(Rect, Hit)]> {
+        std::cell::Ref::map(self.0.borrow(), Vec::as_slice)
     }
 
     #[cfg(test)]
@@ -107,18 +115,18 @@ pub fn fit(text: &str, width: usize, tail: bool) -> String {
         return String::new();
     }
     let mut left = width - 1;
-    let mut take = |c: &char| {
-        let w = c.width().unwrap_or(0);
+    let mut take = |c: &&str| {
+        let w = c.width();
         let ok = w <= left;
         left = left.saturating_sub(w);
         ok
     };
     if tail {
-        let mut kept: Vec<char> = text.chars().rev().take_while(|c| take(c)).collect();
+        let mut kept: Vec<_> = text.graphemes(true).rev().take_while(&mut take).collect();
         kept.reverse();
         format!("…{}", kept.into_iter().collect::<String>())
     } else {
-        format!("{}…", text.chars().take_while(|c| take(c)).collect::<String>())
+        format!("{}…", text.graphemes(true).take_while(take).collect::<String>())
     }
 }
 
@@ -160,14 +168,14 @@ pub fn fit_paths(paths: &[String], width: usize) -> Vec<String> {
 pub fn broken(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut used = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
+    for c in text.graphemes(true) {
+        let w = c.width();
         if used + w > width.max(2) {
             lines.push(String::new());
             used = 0;
         }
         used += w;
-        lines.last_mut().expect("never empty").push(c);
+        lines.last_mut().expect("never empty").push_str(c);
     }
     lines
 }
@@ -238,22 +246,15 @@ pub struct Buttons<'a> {
 
 impl Buttons<'_> {
     fn draw(&mut self, f: &mut Frame, key: &str, title: &str, look: Look, code: KeyCode, at_end: bool) {
-        let p = theme::get();
-        let cap = if key.is_empty() { String::new() } else { format!(" {key} ") };
-        let width = (cap.width() + title.width() + 2) as u16;
-        if width > self.room.width || self.room.height == 0 {
+        let ideal = title.width() + if key.is_empty() { 2 } else { key.width() + 4 };
+        let width = ideal.min(self.room.width as usize);
+        if width < title.width().max(1) || self.room.height == 0 {
             return;
         }
+        let width = width as u16;
         let x = if at_end { self.room.right() - width } else { self.room.x };
         let area = Rect { x, width, height: 1, ..self.room };
-        let line = match look {
-            Look::Danger => Line::from(vec![cap.bold(), format!(" {title} ").bold()]).fg(p.ink).bg(p.red),
-            _ => {
-                let title = format!(" {title} ").fg(if look == Look::On { p.mint } else { p.text });
-                Line::from(vec![cap.bold().fg(p.blue).bg(p.selected), title])
-            }
-        };
-        put(f, area, line);
+        controls::shortcut(f, area, key, title, look);
         self.targets.add(area, Hit::Key(code));
         self.room.width -= width;
         if !at_end {
@@ -294,7 +295,7 @@ pub fn dialog(f: &mut Frame, targets: &Targets, width: u16, height: u16, border:
     targets.add(all, Hit::Nothing);
     let (w, h) = (width.min(all.width), height.min(all.height));
     let area = Rect { x: all.x + (all.width - w) / 2, y: all.y + (all.height - h) / 2, width: w, height: h };
-    f.render_widget(Clear, area);
+    f.render_widget(ClearOverlay, area);
     let block = Block::bordered().border_style(Style::new().fg(border)).style(Style::new().bg(p.side).fg(p.text));
     f.render_widget(block, area);
     inset(area, 3, 1)

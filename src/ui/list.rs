@@ -28,7 +28,7 @@ pub struct List {
     pub items: Vec<Item>,
     pub marks: HashSet<PathBuf>,
     pub sort: Sort,
-    pub query: String,
+    pub query: super::text::TextField,
     /// Shows only what has not changed for this many days.
     pub min_age: i64,
     pub show_small: bool,
@@ -46,7 +46,7 @@ impl Default for List {
             items: vec![],
             marks: HashSet::new(),
             sort: Sort::Size,
-            query: String::new(),
+            query: Default::default(),
             min_age: 0,
             show_small: false,
             folded: HashSet::new(),

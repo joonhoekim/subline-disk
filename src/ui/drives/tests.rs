@@ -1,10 +1,8 @@
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+mod flow;
+mod responsive;
 
 use super::*;
-use crate::config::Config;
-use crate::health::{Attribute, Reading, Report, Sample};
-use crate::ui::{Start, Tab};
+use crate::health::{Attribute, Reading, Sample};
 
 fn sample(time: i64, temperature_c: Option<i64>, errors: u64) -> Sample {
     Sample {
@@ -82,13 +80,15 @@ fn summary_includes_identity_lifetime_totals_and_observed_temperatures() {
 fn trends_distinguish_gaps_flat_series_and_large_counter_changes() {
     let mut d = drive();
     d.history = vec![sample(0, Some(-4), u64::MAX - 2), sample(60, None, u64::MAX - 1), sample(120, Some(8), u64::MAX)];
-    let rendered = text(trends::lines(&d, 90), 90);
+    let rendered = text(trends::table(&d, 90).1, 90);
     for label in [
         "3 checks over 2 min",
-        "min -4°C",
-        "max 8°C",
+        "× missing",
+        "-4°C",
+        "8°C",
         "▁×█",
-        "Wear  101%",
+        "Wear",
+        "101%",
         "▁▁▁",
         "Media errors",
         "▁▅█",
@@ -98,13 +98,24 @@ fn trends_distinguish_gaps_flat_series_and_large_counter_changes() {
     ] {
         assert!(rendered.contains(label), "{label} missing from {rendered}");
     }
+    let (mut header, rows) = trends::table(&d, 220);
+    header.extend(rows);
+    let rendered = text(header, 220);
+    let errors = rendered.lines().find(|line| line.contains("Media errors")).unwrap();
+    let values: Vec<_> = errors.split_whitespace().filter_map(|s| s.parse::<u64>().ok()).collect();
+    assert_eq!(values, [u64::MAX, u64::MAX - 2, u64::MAX]);
+    assert!(errors.contains("▁▅█"), "{errors}");
     d.history = (0..50).map(|n| sample(n, None, n as u64)).collect();
-    let rendered = text(trends::lines(&d, 26), 26);
+    let rendered = text(trends::table(&d, 26).1, 26);
     assert!(rendered.contains("Last 26 of 50 checks") && !rendered.contains("Temperature"), "{rendered}");
+    let compact = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("Media errors Latest 49 Min 24 Max 49"), "{rendered}");
+    let graph = rendered.lines().find(|line| line.trim().ends_with('█')).unwrap();
+    assert_eq!(graph.trim().width(), 26, "{graph}");
     d.history.truncate(1);
-    assert!(text(trends::lines(&d, 40), 40).contains("One check"));
+    assert!(text(trends::table(&d, 40).1, 40).contains("One check"));
     d.history.clear();
-    assert!(text(trends::lines(&d, 40), 40).contains("No history"));
+    assert!(text(trends::table(&d, 40).1, 40).contains("No history"));
 }
 
 fn attribute(id: u64) -> Attribute {
@@ -129,6 +140,8 @@ fn attributes_retain_long_raw_values_and_optional_columns() {
     let header = header.unwrap().to_string();
     assert!(header.contains("Raw") && !header.contains("Worst"));
     assert!(text(lines, 40).replace([' ', '\n'], "").contains(&raw));
+    let header = attributes::table(&d, 220).0.unwrap().to_string();
+    assert_eq!(header.split_whitespace().collect::<Vec<_>>(), ["SMART", "attribute", "│", "Raw", "│", "Meaning"]);
 
     d.reading.attributes = vec![Attribute { name: "온도".into(), raw, worst: None, ..attribute(194) }, attribute(197)];
     for width in [22, 36, 60, 90] {
@@ -141,7 +154,7 @@ fn attributes_retain_long_raw_values_and_optional_columns() {
 }
 
 #[test]
-fn ata_explanations_wrap_under_their_values_and_compare_only_normalized_scores() {
+fn ata_explanations_follow_their_values_and_compare_only_normalized_scores() {
     let mut d = drive();
     d.reading.attributes = vec![
         Attribute { name: "Current_Pending_Sector".into(), raw: "2".into(), value: Some(42), ..attribute(197) },
@@ -154,18 +167,18 @@ fn ata_explanations_wrap_under_their_values_and_compare_only_normalized_scores()
         let rendered = lines.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut rest = rendered.as_str();
         for part in [
-            "2 sectors awaiting possible remapping",
-            "Normalized value 42 is at the threshold of 42",
+            "2 sectors awaiting remap",
+            "Normalized 42 = 42",
             "31 (Min/Max",
             "Drive temperature is 31°C",
-            "above the threshold of 42",
+            "Normalized 123 > 42",
             "Vendor_Field",
             "Raw units unknown",
             "No active threshold",
         ] {
             rest = rest.split_once(part).unwrap_or_else(|| panic!("{part} missing from {rendered}")).1;
         }
-        assert!(!rendered.contains("remapped to spares"));
+        assert!(!rendered.contains("remapped"));
     }
 }
 
@@ -188,7 +201,7 @@ fn missing_or_packed_raw_values_do_not_become_counts() {
     let rendered = attributes_text(&d);
     assert!(rendered.contains("Raw format varies") && rendered.contains("No threshold reported"));
     assert!(rendered.contains("Count unavailable") && rendered.contains("Cannot compare"));
-    assert!(rendered.contains("combine several counters") && rendered.contains("below the threshold of 40"));
+    assert!(rendered.contains("combine several counters") && rendered.contains("Normalized 38 < 40"));
     assert!(!rendered.contains("12 sectors") && !rendered.contains("No uncorrectable"));
 }
 
@@ -210,7 +223,7 @@ fn nvme_explains_warning_bits_endurance_and_spare_boundaries() {
     d.reading.spare_percent = Some(9);
     d.reading.attributes = vec![field("available_spare_threshold", "10"), field("critical_warning", "0")];
     let rendered = attributes_text(&d);
-    assert!(rendered.contains("drops below 10%") && rendered.contains("now below that limit"));
+    assert!(rendered.contains("Warns below 10%") && rendered.contains("Now below that limit"));
     assert!(rendered.contains("no active critical warnings"));
     d.reading.spare_percent = None;
     assert!(attributes_text(&d).contains("Current percentage unavailable"));
@@ -245,59 +258,18 @@ fn attributes_compare_matching_nonzero_counts_with_the_previous_check() {
         field("Offline_Uncorrectable_Sector_Ct", "4"),
     ];
     let rendered = attributes_text(&d);
-    assert!(rendered.contains("Count increased by 3") && rendered.contains("Count increased by 2"));
-    assert!(rendered.contains("Count unchanged since the previous check"));
+    assert!(rendered.contains("+3 since last check") && rendered.contains("+2 since last check"));
+    assert!(rendered.contains("Count unchanged"));
     d.reading.media_errors = Some(2);
     d.reading.attributes = vec![field("media_errors", "2")];
-    assert!(attributes_text(&d).contains("Count increased by 1"));
+    assert!(attributes_text(&d).contains("+1 since last check"));
     d.reading.attributes[0].raw = "2 (3 4)".into();
-    assert!(!attributes_text(&d).contains("previous check"));
+    assert!(!attributes_text(&d).contains("since last check") && !attributes_text(&d).contains("Count unchanged"));
     d.reading.attributes[0].raw = "2".into();
     d.previous = None;
-    assert!(!attributes_text(&d).contains("previous check"));
+    assert!(!attributes_text(&d).contains("since last check") && !attributes_text(&d).contains("Count unchanged"));
     d.previous = Some(sample(0, None, 0));
     d.reading.media_errors = Some(0);
     d.reading.attributes = vec![field("media_errors", "0")];
-    assert!(!attributes_text(&d).contains("previous check"));
-}
-
-#[test]
-fn selector_and_attribute_header_remain_visible_while_scrolling() {
-    let home = tempfile::tempdir().unwrap();
-    let mut app = App::new(Config::parse(home.path(), "").unwrap(), Start::Clean);
-    while app.scan.is_some() {
-        app.receive();
-    }
-    let mut d = drive();
-    d.reading.attributes = (1..=24).map(attribute).collect();
-    app.health = Some(Report { checked_at: 120, devices: vec![d], problem: None, io_stall_percent_60s: None });
-    app.tab = Tab::Health;
-    app.select_drive(1);
-    let screen = |app: &mut App, width, height| {
-        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
-        t.draw(|f| app.draw(f)).unwrap();
-        t.backend().to_string()
-    };
-    let click = |app: &mut App, key| {
-        let (_, hit) = app.targets.all().into_iter().find(|(_, h)| *h == Hit::Key(KeyCode::Char(key))).unwrap();
-        app.click(hit);
-        assert_eq!(app.health_scroll, 0);
-    };
-    for width in [32, 80] {
-        screen(&mut app, width, 12);
-        click(&mut app, 'i');
-        app.normal_key(KeyCode::End);
-        let page = screen(&mut app, width, 12);
-        assert!(app.health_scroll > 0 && page.contains("SMART attribute") && page.contains("raw-24"), "{page}");
-        click(&mut app, 't');
-        assert!(screen(&mut app, width, 12).contains("3 checks"));
-        click(&mut app, 's');
-        assert_eq!(app.health_view, View::Summary);
-    }
-    for key in ['t', 'i'] {
-        app.normal_key(KeyCode::Char(key));
-        for (width, height) in [(1, 1), (2, 16), (12, 8)] {
-            screen(&mut app, width, height);
-        }
-    }
+    assert!(!attributes_text(&d).contains("since last check") && !attributes_text(&d).contains("Count unchanged"));
 }

@@ -32,6 +32,22 @@ pub struct Theme {
     pub ink: Color,
 }
 
+// Match the built-in workbench palette on terminals with true colour but no OSC replies.
+const WORKBENCH: Theme = Theme {
+    base: Color::Rgb(16, 20, 28),
+    ink: Color::Rgb(16, 20, 28),
+    hover: Color::Rgb(34, 38, 46),
+    side: Color::Rgb(23, 28, 37),
+    rule: Color::Rgb(50, 60, 76),
+    text: Color::Rgb(218, 225, 236),
+    muted: Color::Rgb(135, 149, 171),
+    mint: Color::Rgb(114, 224, 185),
+    gold: Color::Rgb(251, 193, 110),
+    blue: Color::Rgb(145, 180, 255),
+    red: Color::Rgb(250, 135, 142),
+    selected: Color::Rgb(34, 61, 61),
+};
+
 /// For a terminal that does not tell its colours.
 const PLAIN: Theme = Theme {
     base: Color::Reset,
@@ -82,9 +98,15 @@ pub fn get() -> Theme {
 
 /// Asks the terminal for its colours. It has to be in raw mode, and nothing else may read from it yet.
 pub fn init() {
-    if let Some(theme) = ask().as_deref().and_then(read) {
-        THEME.set(theme);
-    }
+    let theme = match std::env::var("SLD_THEME").as_deref() {
+        Ok("default") => WORKBENCH,
+        Ok("ansi") => PLAIN,
+        _ => ask().as_deref().and_then(read).unwrap_or_else(|| match std::env::var("COLORTERM").as_deref() {
+            Ok("truecolor" | "24bit") => WORKBENCH,
+            _ => PLAIN,
+        }),
+    };
+    THEME.set(theme);
 }
 
 fn mix(a: Rgb, b: Rgb, percent: u16) -> Rgb {
@@ -102,9 +124,9 @@ fn from_colors(text: Rgb, base: Rgb, [red, gold, blue, mint]: [Rgb; 4]) -> Theme
         side: shade(5),
         hover: shade(9),
         selected: shade(16),
-        rule: shade(22),
+        rule: shade(20),
         text: color(text),
-        muted: shade(62),
+        muted: shade(65),
         mint: color(mint),
         gold: color(gold),
         blue: color(blue),

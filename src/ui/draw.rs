@@ -15,6 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+use super::controls;
 use super::list::{List, Row, Sort};
 use super::paint::{
     Buttons, Hit, Look, bar, broken, dialog, ends, fill, fit, fit_path, fit_paths, gauge, inset, left, put, right, row,
@@ -165,21 +166,10 @@ impl App {
     }
 
     /// Shows what a click would reach.
-    fn draw_hover(&self, f: &mut Frame) {
-        let p = theme::get();
-        let Some((area, hit)) = self.hovered() else { return };
-        let area = area.intersection(f.area());
-        for at in area.positions() {
-            let cell = &mut f.buffer_mut()[at];
-            match hit {
-                Hit::Nothing | Hit::Grip => {}
-                Hit::Row(_) | Hit::Mark(_) | Hit::Drive(_) if cell.bg == p.selected => {}
-                Hit::Row(_) | Hit::Mark(_) | Hit::Drive(_) => _ = cell.set_bg(p.hover),
-                // Only the name: what is inside keeps its colours.
-                Hit::Tile(_) if at.y > area.y || cell.bg == p.text => {}
-                _ if cell.bg == p.red || cell.bg == p.mint => {}
-                _ => _ = cell.set_bg(p.rule),
-            }
+    fn draw_hover(&mut self, f: &mut Frame) {
+        // Help uses the entire screen as a click-to-close target.
+        if self.drag.is_none() && !matches!(self.mode, Mode::Help) {
+            self.feedback.draw(f, &self.targets, self.mouse);
         }
     }
 
@@ -194,17 +184,21 @@ impl App {
             ("Health", Tab::Health, '4'),
             ("Benchmark", Tab::Benchmark, '5'),
         ];
-        for (name, tab, key) in tabs {
-            let title = if area.width < 41 {
-                format!(" {key} ")
-            } else if area.width < 51 {
-                format!(" {name} ")
-            } else {
-                format!("  {name}  ")
-            };
-            let width = (title.len() as u16).min(area.right() - x);
+        // Spend spare cells on padding before falling back to shorter names.
+        let names = match area.width {
+            36.. => tabs.map(|(name, _, _)| name),
+            27.. => ["Clean", "Disk", "Log", "Health", "Test"],
+            _ => ["1", "2", "3", "4", "5"],
+        };
+        let used = names.iter().map(|name| name.width() as u16).sum::<u16>();
+        let pad = (area.width.saturating_sub(used) / tabs.len() as u16).min(4);
+        if pad == 1 && area.width > used + 5 {
+            x += 1;
+        }
+        for ((_, tab, key), name) in tabs.into_iter().zip(names) {
+            let width = (name.width() as u16 + pad).min(area.right() - x);
             let place = Rect { x, width, ..area };
-            put(f, place, if tab == self.tab { title.fg(p.mint).bg(p.selected).bold() } else { title.fg(p.muted) });
+            controls::tab(f, place, name, tab == self.tab);
             if !self.bench.modal() {
                 self.targets.add(place, Hit::Key(KeyCode::Char(key)));
             }
@@ -284,6 +278,7 @@ impl App {
         }
         if self.tab == Tab::Health {
             buttons.add_right(f, "q", "Quit", Look::Plain, key('q'));
+            buttons.add_right(f, "?", "Keys", Look::Plain, key('?'));
             if self.smartctl.loading() {
                 buttons.add(f, "Esc", "Cancel", Look::On, KeyCode::Esc);
             } else if self.checking.is_none() {
@@ -296,15 +291,21 @@ impl App {
                 }
             }
             if self.health.as_ref().is_some_and(|h| !h.devices.is_empty()) {
-                buttons.add(f, "↑", "Prev", Look::Plain, KeyCode::Up);
-                buttons.add(f, "↓", "Next", Look::Plain, KeyCode::Down);
                 buttons.add(f, "a", "ALL", Look::Plain, key('a'));
+                buttons.add(f, "Space", self.health_flow.fold_action(self.health_scroll), Look::Plain, key(' '));
+                if buttons.room.width >= 34 {
+                    buttons.add(f, "[", "Prev section", Look::Plain, key('['));
+                    buttons.add(f, "]", "Next section", Look::Plain, key(']'));
+                }
+                if buttons.room.width >= 18 {
+                    buttons.add(f, "↑", "Prev", Look::Plain, KeyCode::Up);
+                    buttons.add(f, "↓", "Next", Look::Plain, KeyCode::Down);
+                }
             }
-            if self.health_more {
+            if self.health_more && buttons.room.width >= 22 {
                 buttons.add(f, "PgUp", "Up", Look::Plain, KeyCode::PageUp);
                 buttons.add(f, "PgDn", "Down", Look::Plain, KeyCode::PageDown);
             }
-            buttons.add_right(f, "?", "Keys", Look::Plain, key('?'));
             return;
         }
         if matches!(self.mode, Mode::Search) {

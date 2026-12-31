@@ -1,11 +1,12 @@
 //! Compare physical devices above the selected drive's readings and mounted filesystems.
 mod attributes;
+mod flow;
+pub(super) use flow::{Flow, Section};
 #[cfg(test)]
 mod tests;
 mod trends;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
@@ -13,43 +14,31 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::draw::wrapped;
-use super::paint::{Hit, Targets, bar, broken, fit, fit_path, inset, left, put, right, row, scrollbar};
-use super::{App, theme};
+use super::paint::{Hit, bar, broken, fit, fit_path, inset, left, put, right, row, scrollbar};
+use super::{App, controls, theme};
 use crate::health::{Drive, Filesystem, Status};
-
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum View {
-    #[default]
-    Summary,
-    Trends,
-    Attributes,
-}
-
-fn selector(f: &mut Frame, area: Rect, targets: &Targets, selected: View) {
-    let p = theme::get();
-    let mut x = area.x;
-    for (view, key, title, short) in [
-        (View::Summary, 's', "Summary", "Summary"),
-        (View::Trends, 't', "Trends", "Trends"),
-        (View::Attributes, 'i', "Attributes", "SMART"),
-    ] {
-        let text = match area.width {
-            35.. => format!(" {key} {title} "),
-            30.. => format!(" {key} {short} "),
-            27.. => format!(" {key} {short}"),
-            9.. => format!(" {key} "),
-            _ => key.to_string(),
-        };
-        let place = Rect { x, width: (text.len() as u16).min(area.right() - x), ..area };
-        put(f, place, if view == selected { text.fg(p.mint).bg(p.selected).bold() } else { text.fg(p.muted) });
-        targets.add(place, Hit::Key(KeyCode::Char(key)));
-        x += place.width;
-    }
-}
 
 // A firmware revision or raw SMART value can be wider than the entire pane.
 fn note(text: &str, width: usize, color: Color) -> impl Iterator<Item = Line<'static>> + use<> {
     wrapped(text, width).into_iter().flat_map(move |s| broken(&s, width)).map(move |s| Line::from(s).fg(color))
+}
+
+// Wrap between fields so a measurement stays with its label and unit.
+fn fields(items: impl IntoIterator<Item = String>, separator: &str, width: usize, color: Color) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && line.width() + separator.width() + item.width() > width {
+            lines.extend(note(&line, width, color));
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push_str(separator);
+        }
+        line.push_str(&item);
+    }
+    lines.extend(note(&line, width, color));
+    lines
 }
 
 fn duration(seconds: i64) -> String {
@@ -133,7 +122,7 @@ fn drive_row(entry: Entry, selected: bool, width: usize) -> Line<'static> {
         if header { title.into() } else { data.unwrap_or_else(|| "—".into()) }
     };
     let (name, model, capacity, (label, color)) = match entry {
-        Entry::Header => ("Drive", None, None, ("Health", p.muted)),
+        Entry::Header => ("Drive", None, None, ("Health", p.mint)),
         Entry::All(drives) => {
             let bytes = drives.iter().try_fold(0u64, |sum, d| sum.checked_add(d.reading.capacity_bytes?));
             let noun = if drives.len() == 1 { "drive" } else { "drives" };
@@ -141,34 +130,48 @@ fn drive_row(entry: Entry, selected: bool, width: usize) -> Line<'static> {
         }
         Entry::Device(d) => (name(d), d.reading.model.clone(), d.reading.capacity_bytes, status(d)),
     };
+    let show_capacity = width >= 30;
     let temp = width >= 41;
     let wear = width >= 48;
-    let fixed = 2 + 10 + 2 + 11 + usize::from(temp) * 8 + usize::from(wear) * 7;
+    let gap = if width >= 56 { 3 } else { 1 };
+    let fixed = 2
+        + 11
+        + gap
+        + usize::from(show_capacity) * (10 + gap)
+        + usize::from(temp) * (6 + gap)
+        + usize::from(wear) * (5 + gap);
     let room = width.saturating_sub(fixed);
-    let name_width = if room >= 23 { 10 } else { room.max(5) };
+    let show_model = room >= 20 + gap;
+    let name_width = if show_model { 10 } else { room.max(5) };
     let marker = if selected { "› ".fg(p.mint).bold() } else { "  ".into() };
-    let mut cells = vec![marker, left(&fit(name, name_width, false), name_width).into()];
-    if room >= 23 {
-        let model = value("Model", model);
-        let space = room - name_width;
-        cells.push(left(&fit(&model, space.saturating_sub(1), false), space).into());
+    let mut cells = vec![marker, left(&controls::middle(name, name_width), name_width).into()];
+    if show_model {
+        let space = room - name_width - gap;
+        cells.push(controls::separator(gap));
+        cells.push(left(&controls::middle(&value("Model", model), space), space).into());
     }
-    let capacity = value("Capacity", capacity.map(size));
-    cells.push(right(&capacity, 10).into());
+    if show_capacity {
+        let capacity = value("Capacity", capacity.map(size));
+        cells.push(controls::separator(gap));
+        cells.push(right(&capacity, 10).into());
+    }
     if temp {
         let t = value("Temp", r.and_then(|r| r.temperature_c).map(|t| format!("{t}°C")));
-        cells.push(right(&t, 8).into());
+        cells.push(controls::separator(gap));
+        cells.push(right(&t, 6).into());
     }
     if wear {
         let used = value("Wear", r.and_then(|r| r.endurance_used_percent).map(|n| format!("{n}%")));
-        cells.push(right(&used, 7).into());
+        cells.push(controls::separator(gap));
+        cells.push(right(&used, 5).into());
     }
-    cells.push(format!("  {label:<11}").fg(color).bold());
+    cells.push(controls::separator(gap));
+    cells.push(format!("{label:<11}").fg(color).bold());
     let line = Line::from(cells);
     if selected {
         line.bg(p.selected).bold()
     } else if header {
-        line.fg(p.muted)
+        controls::table_header(line, width)
     } else if matches!(entry, Entry::All(_)) {
         line.bold()
     } else {
@@ -191,7 +194,7 @@ fn mounts(lines: &mut Vec<Line<'static>>, drives: &[Drive], all: bool, width: us
     let track = if columns < 59 { 0 } else { (columns - 53).min(24) };
     let mount = columns.saturating_sub(track + 37);
     if mount >= 12 {
-        lines.push(
+        lines.push(controls::table_header(
             Line::from(format!(
                 "{}{}{}{:>10}{:>11}{}{:>10}",
                 if all { left("Drive", device) } else { String::new() },
@@ -201,9 +204,9 @@ fn mounts(lines: &mut Vec<Line<'static>>, drives: &[Drive], all: bool, width: us
                 "Available",
                 if show_reserved { "  Reserved" } else { "" },
                 "Total"
-            ))
-            .fg(p.muted),
-        );
+            )),
+            width,
+        ));
     }
     for (drive, fs) in filesystems {
         let used = size(fs.used_bytes);
@@ -224,19 +227,7 @@ fn mounts(lines: &mut Vec<Line<'static>>, drives: &[Drive], all: bool, width: us
             if reserved(fs) > 0 {
                 amounts.push(format!("{} reserved", size(reserved(fs))));
             }
-            // Keep each amount with its unit and label across line breaks.
-            let mut line = String::new();
-            for amount in amounts {
-                if !line.is_empty() && line.width() + 5 + amount.width() > width {
-                    lines.extend(note(&line, width, p.text));
-                    line.clear();
-                }
-                if !line.is_empty() {
-                    line.push_str("  ·  ");
-                }
-                line.push_str(&amount);
-            }
-            lines.extend(note(&line, width, p.text));
+            lines.extend(fields(amounts, "  ·  ", width, p.text));
             continue;
         }
         let mut cells = vec![];
@@ -264,22 +255,28 @@ fn mounts(lines: &mut Vec<Line<'static>>, drives: &[Drive], all: bool, width: us
 fn overview(drives: &[Drive], width: usize) -> Vec<Line<'static>> {
     let p = theme::get();
     let mut lines = vec![];
+    let mut counts = Line::from("Drive health".fg(p.text).bold());
+    for (status, label, color) in [
+        (Status::Critical, "critical", p.red),
+        (Status::Attention, "with warnings", p.gold),
+        (Status::Unavailable, "unavailable", p.muted),
+        (Status::Passed, "passed", p.mint),
+    ] {
+        let count = drives.iter().filter(|d| d.status == status).count();
+        if count > 0 {
+            let text = format!("{count} {label}");
+            if counts.width() + 5 + text.width() > width {
+                lines.push(std::mem::take(&mut counts));
+            } else {
+                counts.push_span("  ·  ".fg(p.rule));
+            }
+            counts.push_span(text.fg(color));
+        }
+    }
+    lines.push(counts);
     let mut note = |text: &str, color| {
         lines.extend(wrapped(text, width).into_iter().map(|s| Line::from(s).fg(color)));
     };
-    let counts = [
-        (Status::Critical, "critical"),
-        (Status::Attention, "with warnings"),
-        (Status::Unavailable, "unavailable"),
-        (Status::Passed, "passed"),
-    ]
-    .into_iter()
-    .filter_map(|(s, label)| {
-        let count = drives.iter().filter(|d| d.status == s).count();
-        (count > 0).then(|| format!("{count} {label}"))
-    })
-    .collect::<Vec<_>>();
-    note(&format!("Drive health  ·  {}", counts.join("  ·  ")), p.text);
     for d in drives {
         if let Some(advice) = d.advice.first() {
             note(&format!("{}  {advice}", name(d)), if d.status == Status::Critical { p.red } else { p.gold });
@@ -447,7 +444,7 @@ impl App {
         }
         let width = area.width.saturating_sub(1) as usize;
         let visible = drives.len().min((area.height as usize / 3).max(1));
-        let first = self.drive_row.saturating_sub(1 + visible / 2).min(drives.len() - visible);
+        let first = self.health_flow.list.layout(drives.len(), visible, self.drive_row.saturating_sub(1));
         put(f, row(area, 0), drive_row(Entry::Header, false, width));
         put(f, row(area, 1), drive_row(Entry::All(drives), self.drive_row == 0, width));
         self.targets.add(row(area, 1), Hit::Drive(0));
@@ -458,44 +455,9 @@ impl App {
         }
         scrollbar(f, Rect { height: visible as u16, ..row(area, 2) }.intersection(area), drives.len(), first);
         let top = (visible as u16 + 2).min(area.height);
-        let mut body = Rect { y: area.y + top, height: area.height - top, ..area };
-        if body.height > 3 || (self.drive_row > 0 && body.height > 1) {
-            if self.drive_row == 0 {
-                put(f, row(body, 0), "─".repeat(width).fg(p.rule));
-            } else {
-                selector(f, row(body, 0), &self.targets, self.health_view);
-            }
-            body.y += 1;
-            body.height -= 1;
-        }
-        let mut body = inset(body, if body.width >= 40 { 2 } else { 0 }, 0);
-        let width = body.width.saturating_sub(1) as usize;
-        let (header, mut lines) = if self.drive_row == 0 {
-            (None, overview(drives, width))
-        } else {
-            let drive = &drives[self.drive_row - 1];
-            match self.health_view {
-                View::Summary => (None, summary(drive, report.checked_at, width)),
-                View::Trends => (None, trends::lines(drive, width)),
-                View::Attributes => attributes::table(drive, width),
-            }
-        };
-        if let Some(header) = header {
-            if body.height > 1 {
-                put(f, row(body, 0), header);
-                body.y += 1;
-                body.height -= 1;
-            } else {
-                lines.insert(0, header);
-            }
-        }
-        let len = lines.len();
-        self.health_page = body.height.saturating_sub(1).max(1) as usize;
-        self.health_more = len > body.height as usize;
-        self.health_scroll = self.health_scroll.min(len.saturating_sub(body.height as usize));
-        for (i, line) in (0..body.height).zip(lines.into_iter().skip(self.health_scroll)) {
-            put(f, row(body, i), line);
-        }
-        scrollbar(f, body, len, self.health_scroll);
+        let body = Rect { y: area.y + top, height: area.height - top, ..area };
+        let body = inset(body, if body.width >= 40 { 2 } else { 0 }, 0);
+        self.health_more =
+            self.health_flow.draw(f, body, &self.targets, report, self.drive_row, &mut self.health_scroll);
     }
 }

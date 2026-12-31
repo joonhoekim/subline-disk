@@ -3,11 +3,11 @@ mod ata;
 mod nvme;
 
 use ratatui::style::Stylize;
-use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
+use ratatui::text::Line;
 
-use super::{broken, left, note, right, theme};
+use super::{broken, fields, note, theme};
 use crate::health::{Attribute, Drive};
+use crate::ui::table::{Column, Detail, Table};
 
 fn number(value: Option<u64>) -> String {
     value.map_or_else(|| "—".into(), |n| n.to_string())
@@ -39,13 +39,13 @@ fn change(drive: &Drive, a: &Attribute) -> Option<String> {
         return None;
     }
     match now.cmp(&before) {
-        std::cmp::Ordering::Greater => Some(format!(" Count increased by {} since the previous check.", now - before)),
-        std::cmp::Ordering::Equal => Some(" Count unchanged since the previous check.".into()),
+        std::cmp::Ordering::Greater => Some(format!(" +{} since last check.", now - before)),
+        std::cmp::Ordering::Equal => Some(" Count unchanged.".into()),
         std::cmp::Ordering::Less => None,
     }
 }
 
-fn explain(lines: &mut Vec<Line<'static>>, drive: &Drive, a: &Attribute, width: usize) {
+fn explanation(drive: &Drive, a: &Attribute) -> String {
     let reading = &drive.reading;
     let has_ata_fields = a.id.is_some() || a.value.is_some() || a.worst.is_some() || a.threshold.is_some();
     let mut description =
@@ -57,11 +57,7 @@ fn explain(lines: &mut Vec<Line<'static>>, drive: &Drive, a: &Attribute, width: 
     if let Some(change) = change(drive, a) {
         description.push_str(&change);
     }
-    let indent = if width >= 24 { "  " } else { "" };
-    for mut line in note(&description, width - indent.len(), theme::get().muted) {
-        line.spans.insert(0, Span::raw(indent));
-        lines.push(line);
-    }
+    description
 }
 
 fn stacked(drive: &Drive, width: usize) -> Vec<Line<'static>> {
@@ -71,12 +67,15 @@ fn stacked(drive: &Drive, width: usize) -> Vec<Line<'static>> {
         let title = a.id.map_or_else(|| a.name.clone(), |id| format!("ID {id}  {}", a.name));
         lines.extend(note(&title, width, p.blue).map(|line| line.bold()));
         if a.value.is_some() || a.worst.is_some() || a.threshold.is_some() {
-            let text =
-                format!("Value {}  Worst {}  Threshold {}", number(a.value), number(a.worst), number(a.threshold));
-            lines.extend(note(&text, width, p.muted));
+            let values = [
+                format!("Value {}", number(a.value)),
+                format!("Worst {}", number(a.worst)),
+                format!("Threshold {}", number(a.threshold)),
+            ];
+            lines.extend(fields(values, "  ", width, p.muted));
         }
         lines.extend(broken(&format!("Raw  {}", a.raw), width).into_iter().map(Line::from));
-        explain(&mut lines, drive, a, width);
+        lines.extend(note(&explanation(drive, a), width, p.muted));
     }
     lines
 }
@@ -96,56 +95,30 @@ pub(super) fn table(drive: &Drive, width: usize) -> (Option<Line<'static>>, Vec<
     // NVMe logs typically have only a name and a raw value.
     let ids = attrs.iter().any(|a| a.id.is_some());
     let normalized = attrs.iter().any(|a| a.value.is_some() || a.worst.is_some() || a.threshold.is_some());
-    let digits = |label: &str, field: fn(&Attribute) -> Option<u64>| {
-        attrs.iter().filter_map(field).max().map_or(label.len(), |n| n.to_string().len().max(label.len()))
-    };
-    let id = digits("ID", |a| a.id);
-    let value = digits("Value", |a| a.value);
-    let worst = digits("Worst", |a| a.worst);
-    let threshold = digits("Threshold", |a| a.threshold);
-    let prefix = if ids { format!("{}  ", right("ID", id)) } else { String::new() };
-    let middle = if normalized {
-        format!("  {:>value$}  {:>worst$}  {:>threshold$}", "Value", "Worst", "Threshold")
-    } else {
-        String::new()
-    };
-    let available = width.saturating_sub(prefix.len() + middle.len() + 2);
-    let title = "SMART attribute";
-    if available < title.len() + 8 {
-        return (Some(Line::from("SMART attributes").fg(p.muted)), stacked(drive, width));
+    let mut columns = vec![];
+    if ids {
+        columns.push(Column::number("ID", p.muted));
     }
-    let name = attrs.iter().map(|a| a.name.width()).max().unwrap().clamp(title.len(), available - 8);
-    let raw = available - name;
-    let header = format!("{prefix}{}{middle}  Raw", left(title, name));
-
-    let mut lines = vec![];
+    columns.push(Column::text("SMART attribute", p.blue).wrap_at(15));
+    if normalized {
+        columns.extend(["Value", "Worst", "Threshold"].map(|name| Column::number(name, p.text)));
+    }
+    columns.push(Column::text("Raw", p.text).wrap_at(8));
+    let mut table = Table::new(columns, Column::text("Meaning", p.muted), Detail::Prose { min_width: 32 });
     for a in attrs {
-        let names = broken(&a.name, name);
-        let values = broken(&a.raw, raw);
-        for i in 0..names.len().max(values.len()) {
-            let mut cells = vec![];
-            if ids {
-                let text = if i == 0 { right(&number(a.id), id) } else { " ".repeat(id) };
-                cells.push(format!("{text}  ").fg(p.muted));
-            }
-            cells.push(left(names.get(i).map_or("", String::as_str), name).fg(p.blue));
-            if normalized {
-                let text = if i == 0 {
-                    format!(
-                        "  {:>value$}  {:>worst$}  {:>threshold$}",
-                        number(a.value),
-                        number(a.worst),
-                        number(a.threshold)
-                    )
-                } else {
-                    " ".repeat(middle.len())
-                };
-                cells.push(text.into());
-            }
-            cells.push(format!("  {}", values.get(i).map_or("", String::as_str)).into());
-            lines.push(Line::from(cells));
+        let mut cells = vec![];
+        if ids {
+            cells.push(number(a.id));
         }
-        explain(&mut lines, drive, a, width);
+        cells.push(a.name.clone());
+        if normalized {
+            cells.extend([a.value, a.worst, a.threshold].map(number));
+        }
+        cells.push(a.raw.clone());
+        table.push(cells, explanation(drive, a));
     }
-    (Some(Line::from(header).fg(p.muted)), lines)
+    match table.render(width) {
+        Some((header, rows)) => (Some(header), rows),
+        None => (Some(Line::from("SMART attributes").fg(p.muted)), stacked(drive, width)),
+    }
 }

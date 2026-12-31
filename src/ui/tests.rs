@@ -190,7 +190,7 @@ fn a_click_while_typing_is_not_typed() {
     let mut app = app(t.path());
     press(&mut app, "/tar");
     click_on(&mut app, |h| *h == Hit::Key(KeyCode::Char('s')));
-    assert_eq!((app.list.query.as_str(), app.list.sort), ("tar", Sort::Oldest));
+    assert_eq!((&*app.list.query, app.list.sort), ("tar", Sort::Oldest));
     assert!(matches!(app.mode, Mode::Normal));
 }
 
@@ -469,4 +469,52 @@ fn a_low_screen_scrolls_the_map_and_a_click_does_not_move_it() {
     let first_words = |s: &str| s.lines().map(|l| l.split_whitespace().last().map(str::to_owned)).nth(5);
     assert_eq!(first_words(&before), first_words(&screen(&mut app, 60, 14)));
     assert!(app.explore.current_rel().is_some_and(|p| p.iter().count() > 1));
+}
+
+#[test]
+fn tabs_stay_separate_and_clickable_at_compact_widths() {
+    let t = home();
+    let mut app = app(t.path());
+    for width in [22, 27, 32, 36, 40, 41, 72, 120] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        let frame = terminal.draw(|f| app.draw(f)).unwrap();
+        let row: String = (0..width).map(|x| frame.buffer[(x, 0)].symbol()).collect();
+        let row = row.replace('▎', " ");
+        let names = match width {
+            36.. => ["Clean", "Disk", "History", "Health", "Benchmark"],
+            27.. => ["Clean", "Disk", "Log", "Health", "Test"],
+            _ => ["1", "2", "3", "4", "5"],
+        };
+        assert_eq!(row.split_whitespace().take(5).collect::<Vec<_>>(), names, "{row}");
+        for (name, key) in names.into_iter().zip('1'..='5') {
+            let x = row.find(name).unwrap() as u16;
+            assert_eq!(app.targets.at((x, 0).into()).unwrap().1, Hit::Key(KeyCode::Char(key)));
+        }
+    }
+}
+
+#[test]
+fn pastes_only_edit_a_focused_field_and_never_trigger_shortcuts() {
+    let t = home();
+    let mut app = app(t.path());
+    app.input(Event::Paste("5f".into()));
+    assert!(app.tab == Tab::Clean);
+    press(&mut app, "/ab");
+    app.key(KeyCode::Left.into());
+    app.input(Event::Paste("한\n글".into()));
+    assert_eq!(app.list.query, "a한글b");
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.list.query.is_empty());
+    press(&mut app, "\n5f");
+    let original = app.bench.target.clone();
+    app.input(Event::Paste("bad\ny".into()));
+    assert!(screen(&mut app, 80, 18).contains("control characters"));
+    app.input(Event::Paste(t.path().display().to_string()));
+    press(&mut app, "X");
+    app.key(KeyCode::Left.into());
+    app.key(KeyCode::Delete.into());
+    assert_eq!(app.bench.target, original);
+    press(&mut app, "\n");
+    assert_eq!(app.bench.target, t.path().canonicalize().unwrap());
+    assert!(!app.bench.running());
 }

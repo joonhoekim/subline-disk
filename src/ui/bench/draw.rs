@@ -4,12 +4,14 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use super::{Panel, State, Unit};
 use crate::benchmark::{Job, Measurement, Run, Settings};
 use crate::model::{age, now};
+use crate::ui::controls::{heading, keycap, table_header};
 use crate::ui::draw::wrapped;
-use crate::ui::paint::{Buttons, Look, Targets, broken, fit, gauge, inset, left, right, row, scrollbar};
+use crate::ui::paint::{Buttons, Hit, Look, Targets, broken, gauge, inset, left, put, right, row, scrollbar};
 use crate::ui::theme;
 
 impl Unit {
@@ -40,7 +42,56 @@ fn since(time: i64) -> String {
 }
 
 fn note(lines: &mut Vec<Line<'static>>, text: &str, width: usize, color: Color) {
-    lines.extend(wrapped(text, width).into_iter().map(|s| Line::from(s).fg(color)));
+    lines.extend(wrapped(text, width).into_iter().flat_map(|s| broken(&s, width)).map(|s| Line::from(s).fg(color)));
+}
+
+fn passes(settings: Settings) -> String {
+    let suffix = if settings.passes == 1 { "pass" } else { "passes" };
+    format!("{} {suffix}", settings.passes)
+}
+
+/// Keep each pair of adjustment keys together with the value it changes.
+fn setup(f: &mut Frame, area: Rect, targets: &Targets, settings: Settings) -> Rect {
+    let width = area.width as usize;
+    let volume = settings.write_bytes() >> 20;
+    let title = if width >= 31 {
+        heading("Setup", &format!("{volume} MiB of test writes"), width)
+    } else {
+        heading("Writes", &format!("{volume} MiB"), width)
+    };
+    put(f, row(area, 0), title);
+    let mut buttons = Buttons { room: row(area, 1), targets };
+    let folder = if width >= 24 { "Folder" } else { "Path" };
+    buttons.add(f, "f", folder, Look::Plain, KeyCode::Char('f'));
+    buttons.add(f, "p", &format!("{:?}", settings.profile), Look::On, KeyCode::Char('p'));
+
+    let size = format!(" {} MiB file ", settings.size_mib);
+    let count = format!(" {} ", passes(settings));
+    let labels = size.width() + count.width() + 2;
+    let key_width = if width >= labels + 4 * 3 { 3 } else { 1 };
+    let both = labels + 4 * key_width;
+    let mut room = buttons.room;
+    if room.width as usize <= both {
+        room = row(area, 2);
+    } else {
+        room.x += 1;
+    }
+    for (minus, value, plus) in [('-', size, '+'), ('[', count, ']')] {
+        let len = (2 * key_width + value.width()) as u16;
+        if room.x + len > area.right() {
+            room = row(area, 3);
+        }
+        let cap = |key: char, x| {
+            let span = keycap(&format!("{key:^key_width$}"));
+            targets.add(Rect { x, width: span.width() as u16, ..room }, Hit::Key(KeyCode::Char(key)));
+            span
+        };
+        let parts = vec![cap(minus, room.x), value.bold(), cap(plus, room.x + len - key_width as u16)];
+        put(f, Rect { width: len, ..room }, Line::from(parts));
+        room.x += len + 2;
+    }
+    let used = room.y - area.y + 1;
+    Rect { y: area.y + used, height: area.height - used, ..area }
 }
 
 fn table(
@@ -52,50 +103,84 @@ fn table(
     previous: Option<&Run>,
 ) {
     let p = theme::get();
-    let col = (width.saturating_sub(12) / 2).min(31);
-    let change = previous.is_some() && col >= 20;
-    let number =
-        |job, measurements: &[Measurement]| measurements.iter().rev().find(|m| m.job == job).map(|m| unit.value(m));
-    let cell = |job: Job| -> Vec<Span<'static>> {
-        let current = number(job, data);
+    let title = if width >= unit.name().width() + 14 {
+        heading("Measurements", unit.name(), width)
+    } else {
+        heading(unit.name(), "", width)
+    };
+    lines.push(title);
+    let cell = |job: Job| {
+        let number =
+            |measurements: &[Measurement]| measurements.iter().rev().find(|m| m.job == job).map(|m| unit.value(m));
+        let current = number(data);
         let value = match current {
-            None => "—".to_string(),
-            Some(n) if matches!(unit, Unit::Iops) || n >= 10000. => format!("{n:.0}"),
-            Some(n) => format!("{n:.2}"),
+            None => "—".fg(p.muted),
+            Some(n) if matches!(unit, Unit::Iops) || n >= 10000. => format!("{n:.0}").bold(),
+            Some(n) => format!("{n:.2}").bold(),
         };
-        let mut spans = vec![
-            right(&value, if change { col - 8 } else { col })
-                .fg(if current.is_some() { p.text } else { p.muted })
-                .bold(),
-        ];
-        if change {
-            let old = previous.and_then(|run| number(job, &run.results)).filter(|n| *n > 0.);
-            if let Some((n, before)) = current.zip(old) {
-                let delta = (n / before - 1.) * 100.;
-                let good = if matches!(unit, Unit::Latency) { delta < 0. } else { delta > 0. };
-                let color = if delta.abs() < 0.5 {
-                    p.muted
-                } else if good {
-                    p.mint
-                } else {
-                    p.gold
-                };
-                spans.push(right(&format!("{delta:+.0}%"), 8).fg(color));
+        let old = previous.and_then(|run| number(&run.results)).filter(|n| *n > 0.);
+        let change = current.zip(old).map(|(n, before)| {
+            let delta = (n / before - 1.) * 100.;
+            let good = if matches!(unit, Unit::Latency) { delta < 0. } else { delta > 0. };
+            let color = if delta.abs() < 0.5 {
+                p.muted
+            } else if good {
+                p.mint
             } else {
-                spans.push("        ".into());
+                p.gold
+            };
+            format!("{delta:+.0}%").fg(color)
+        });
+        (value, change)
+    };
+    let rows: Vec<_> = settings
+        .jobs()
+        .into_iter()
+        .filter(|j| !j.write)
+        .map(|job| (job.label(), [cell(job), cell(Job { write: true, ..job })]))
+        .collect();
+    let cells = rows.iter().flat_map(|(_, pair)| pair);
+    let label = rows.iter().map(|(name, _)| name.width()).max().unwrap_or(0).max(10);
+    let value = cells.clone().map(|(n, _)| n.width()).max().unwrap_or(0).max(5);
+    let delta = cells.filter_map(|(_, d)| d.as_ref().map(Span::width)).max().unwrap_or(0);
+    let col = width.saturating_sub(label) / 2;
+    let titles = ["Read", "Write"];
+    if col <= value {
+        for (name, pair) in rows {
+            lines.push(Line::from(name).fg(p.blue));
+            for (title, (n, _)) in titles.into_iter().zip(pair) {
+                if title.width() + n.width() < width {
+                    lines.push(Line::from(vec![left(title, width - n.width()).fg(p.muted), n]));
+                } else {
+                    lines.push(Line::from(title).fg(p.muted));
+                    note(lines, &n.content, width, p.text);
+                }
             }
         }
-        spans
-    };
-    lines.push(
-        Line::from(format!("{}{}{}", left(unit.name(), 12), right("Read", col), right("Write", col)))
-            .fg(p.muted)
-            .bg(p.side),
-    );
-    for job in settings.jobs().into_iter().filter(|j| !j.write) {
-        let mut spans = vec![left(&job.label(), 12).fg(p.blue)];
-        spans.extend(cell(job));
-        spans.extend(cell(Job { write: true, ..job }));
+        return;
+    }
+    // Align each heading with the number itself, even when changes are shown.
+    let change = if delta > 0 && col >= value + delta + 4 { delta + 2 } else { 0 };
+    let number = col.min(24.max(value + change + 2)) - change;
+    let mut header = vec![Span::raw(left("Workload", label))];
+    for title in titles {
+        header.push(right(title, number).into());
+        if change > 0 {
+            header.push(right("Δ", change).fg(p.muted));
+        }
+    }
+    lines.push(table_header(Line::from(header), width));
+    for (name, pair) in rows {
+        let mut spans = vec![left(&name, label).fg(p.blue)];
+        for (n, d) in pair {
+            spans.push(" ".repeat(number - n.width()).into());
+            spans.push(n);
+            if change > 0 {
+                let d = d.unwrap_or_default();
+                spans.push(" ".repeat(change - d.width()).into());
+                spans.push(d);
+            }
+        }
         lines.push(Line::from(spans));
     }
 }
@@ -103,42 +188,41 @@ fn table(
 impl Panel {
     pub(in crate::ui) fn draw(&mut self, f: &mut Frame, area: Rect, targets: &Targets) {
         let p = theme::get();
-        let mut area = inset(area, 2, 0);
+        let mut area = inset(area, if area.width >= 64 { 2 } else { 1 }, 0);
         let width = area.width.saturating_sub(1) as usize;
         let mut lines = vec![];
         let mut settings = self.settings;
         let mut target = &self.target;
         let mut index = None;
+        let controls = matches!(self.state, State::Setup) && area.width >= 20 && area.height >= 5;
         match &self.state {
             State::History(i) => {
                 if let Some(run) = self.runs.get(*i) {
                     index = Some(*i);
                     target = &run.target;
                     settings = run.settings;
-                    lines.push(Line::from(format!("History    {} / {}", i + 1, self.runs.len())).fg(p.mint).bold());
+                    lines.push(heading("History", &format!("{} / {}", i + 1, self.runs.len()), width));
                 }
             }
             State::Setup => {
                 index = self.runs.iter().position(|r| &r.target == target && r.settings == settings);
-                let mut buttons = Buttons { room: row(area, 0), targets };
-                buttons.add(f, "f", "Folder", Look::Plain, KeyCode::Char('f'));
-                buttons.add(f, "p", &format!("{:?}", settings.profile), Look::On, KeyCode::Char('p'));
-                for (key, label) in [('-', "Smaller"), ('+', "Larger"), ('[', "Fewer"), (']', "More")] {
-                    buttons.add(f, &key.to_string(), label, Look::Plain, KeyCode::Char(key));
+                if controls {
+                    area = setup(f, area, targets, settings);
                 }
-                let step = area.height.min(2);
-                area.y += step;
-                area.height -= step;
             }
             State::Confirm(plan) => {
                 target = &plan.target;
-                lines.push(Line::from("Confirm benchmark").fg(p.gold).bold());
+                settings = plan.settings;
+                lines.push(heading("Confirm benchmark", "", width));
             }
-            State::Testing(_) => lines.push(Line::from("Benchmark in progress").fg(p.mint).bold()),
-            State::Folder(_) => lines.push(Line::from("Choose an existing folder").fg(p.mint).bold()),
+            State::Testing(test) => {
+                settings = test.settings;
+                lines.push(heading("Benchmark in progress", "", width));
+            }
+            State::Folder(_) => lines.push(heading("Choose an existing folder", "", width)),
         }
-        if let State::Folder(text) = &self.state {
-            lines.push(Line::from(fit(&format!("> {text}▏"), width, true)).bold());
+        if let State::Folder(_) = &self.state {
+            lines.push(Line::from("› ".fg(p.mint)).bg(p.selected));
             note(
                 &mut lines,
                 "Enter a path or use ~/ for your home folder. Esc keeps the current path.",
@@ -146,17 +230,23 @@ impl Panel {
                 p.muted,
             );
         } else {
-            let path = format!("Target    {}", target.display());
-            lines.extend(broken(&path, width).into_iter().map(|s| Line::from(s).bold()));
-            let passes = if settings.passes == 1 { "pass" } else { "passes" };
-            let description = format!(
-                "{:?}  ·  {} MiB file  ·  {} {passes}  ·  {} MiB of test writes",
-                settings.profile,
-                settings.size_mib,
-                settings.passes,
-                settings.write_bytes() >> 20
-            );
-            note(&mut lines, &description, width, p.muted);
+            let path = target.display().to_string();
+            if path.width() + 8 <= width {
+                lines.push(Line::from(vec!["Target  ".fg(p.muted), path.bold()]));
+            } else {
+                lines.push(Line::from("Target").fg(p.muted));
+                lines.extend(broken(&path, width).into_iter().map(|s| Line::from(s).bold()));
+            }
+            if !controls {
+                let description = format!(
+                    "{:?}  ·  {} MiB file  ·  {}  ·  {} MiB of test writes",
+                    settings.profile,
+                    settings.size_mib,
+                    passes(settings),
+                    settings.write_bytes() >> 20
+                );
+                note(&mut lines, &description, width, p.muted);
+            }
         }
         if matches!(self.state, State::Setup) {
             if let Some(message) = self.fio.message() {
@@ -190,11 +280,8 @@ impl Panel {
                 } else {
                     format!("{} / {} measurements", test.samples.len(), total)
                 };
-                let mut spans = vec![progress.fg(p.mint)];
-                if let Some(peak) = test.peak {
-                    spans.push(format!("   Peak {peak}°C").into());
-                }
-                lines.push(Line::from(spans));
+                let peak = test.peak.map(|v| format!("  ·  Peak {v}°C")).unwrap_or_default();
+                note(&mut lines, &format!("{progress}{peak}"), width, p.mint);
                 lines.push(Line::from(gauge(test.samples.len() as u64, total as u64, width, p.mint).to_vec()));
                 lines.push(Line::default());
                 table(&mut lines, width, self.unit, settings, &test.samples, None);
@@ -238,37 +325,60 @@ impl Panel {
         let len = lines.len();
         self.scroll = self.scroll.min(len.saturating_sub(area.height as usize));
         f.render_widget(Paragraph::new(lines).scroll((self.scroll as u16, 0)), area);
+        if let State::Folder(input) = &self.state
+            && self.scroll <= 1
+            && width > 2
+        {
+            let line = row(area, 1 - self.scroll as u16);
+            input.draw(f, Rect { x: line.x + 2, width: width as u16 - 2, ..line }, true, p.text);
+        }
         scrollbar(f, area, len, self.scroll);
     }
 
     pub(in crate::ui) fn foot(&self, f: &mut Frame, mut buttons: Buttons) {
         use KeyCode::{Char, Enter, Esc};
+        let width = buttons.room.width;
         match self.state {
             State::Testing(_) => buttons.add(f, "Esc", "Cancel", Look::On, Esc),
             State::Folder(_) => {
-                buttons.add(f, "Enter", "Use folder", Look::On, Enter);
+                let label = if width >= 32 { "Use folder" } else { "Use" };
+                buttons.add(f, "Enter", label, Look::On, Enter);
                 buttons.add(f, "Esc", "Cancel", Look::Plain, Esc);
             }
             State::Confirm(_) => {
-                buttons.add(f, "y", "Run test", Look::On, Char('y'));
+                let label = if width >= 26 { "Run test" } else { "Run" };
+                buttons.add(f, "y", label, Look::On, Char('y'));
                 buttons.add(f, "Esc", "Cancel", Look::Plain, Esc);
             }
             State::History(_) => {
                 buttons.add(f, "h", "Back", Look::On, Char('h'));
-                buttons.add(f, "↑", "Newer", Look::Plain, KeyCode::Up);
-                buttons.add(f, "↓", "Older", Look::Plain, KeyCode::Down);
+                if width >= 33 {
+                    buttons.add(f, "↑", "Newer", Look::Plain, KeyCode::Up);
+                    buttons.add(f, "↓", "Older", Look::Plain, KeyCode::Down);
+                } else {
+                    buttons.add(f, "", "↑", Look::Plain, KeyCode::Up);
+                    buttons.add(f, "", "↓", Look::Plain, KeyCode::Down);
+                }
                 buttons.add(f, "u", "Unit", Look::Plain, Char('u'));
             }
             State::Setup => {
                 if self.fio.loading() {
                     buttons.add(f, "Esc", "Cancel", Look::On, Esc);
                 } else if self.fio.can_request() {
-                    buttons.add(f, "n", "Use nix shell", Look::On, Char('n'));
+                    let label = match width {
+                        39.. => "Use nix shell",
+                        27.. => "Nix shell",
+                        _ => "Nix",
+                    };
+                    buttons.add(f, "n", label, Look::On, Char('n'));
                 } else {
-                    buttons.add(f, "Enter", "Review", Look::On, Enter);
+                    let key = if width >= 36 { "Enter" } else { "↵" };
+                    buttons.add(f, key, "Review", Look::On, Enter);
                 }
-                buttons.add(f, "u", "Unit", Look::Plain, Char('u'));
-                buttons.add(f, "h", "History", Look::Plain, Char('h'));
+                let key = if buttons.room.width >= 13 { "u" } else { "" };
+                buttons.add(f, key, "Unit", Look::Plain, Char('u'));
+                let label = if buttons.room.width >= 7 { "History" } else { "Runs" };
+                buttons.add(f, "h", label, Look::Plain, Char('h'));
                 buttons.add_right(f, "q", "Quit", Look::Plain, Char('q'));
                 buttons.add_right(f, "?", "Keys", Look::Plain, Char('?'));
             }

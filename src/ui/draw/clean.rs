@@ -80,9 +80,18 @@ impl App {
         let mut buttons = Buttons { room: area, targets: &self.targets };
         let look = |on: bool| if on { Look::On } else { Look::Plain };
         let typing = matches!(self.mode, Mode::Search);
-        if typing || !self.list.query.is_empty() {
-            let text = format!("{}{}", self.list.query, if typing { "▏" } else { "" });
-            buttons.add(f, "/", &fit(&text, (area.width as usize).saturating_sub(8), true), Look::On, key('/'));
+        if typing {
+            let width = (self.list.query.width() + 6).max(16).min(area.width as usize) as u16;
+            let field = Rect { width, ..area };
+            fill(f, field, p.selected);
+            put(f, field, controls::keycap(" / "));
+            let prefix = width.min(4);
+            self.list.query.draw(f, Rect { x: field.x + prefix, width: width - prefix, ..field }, true, p.text);
+            buttons.room.x += width;
+            buttons.room.width -= width;
+        } else if !self.list.query.is_empty() {
+            let text = fit(&self.list.query, (area.width as usize).saturating_sub(8), true);
+            buttons.add(f, "/", &text, Look::On, key('/'));
         } else {
             buttons.add(f, "/", "Find", Look::Plain, key('/'));
         }

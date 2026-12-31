@@ -1,16 +1,22 @@
 //! The screen: candidates, the disk, and what earlier runs did.
 
 mod bench;
+mod controls;
 mod draw;
 mod drives;
 mod explore;
+mod feedback;
 mod input;
 mod list;
 mod map;
+mod overlay;
 mod paint;
 mod pane;
 mod removal;
+mod table;
+mod text;
 mod theme;
+mod viewport;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -23,8 +29,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
-    MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Position, Rect};
@@ -124,14 +130,14 @@ struct Mouse;
 
 impl Mouse {
     fn take() -> Self {
-        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange, EnableBracketedPaste);
         Self
     }
 }
 
 impl Drop for Mouse {
     fn drop(&mut self) {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
     }
 }
 
@@ -148,13 +154,12 @@ pub struct App {
     history_scroll: usize,
     smartctl: crate::tools::Availability,
     health: Option<health::Report>,
-    health_view: drives::View,
+    health_flow: drives::Flow,
     bench: bench::Panel,
     checking: Option<Receiver<health::Report>>,
     health_scroll: usize,
     /// Row zero is ALL. Individual drives start at one.
     drive_row: usize,
-    health_page: usize,
     health_more: bool,
     defer_scan: bool,
     scan: Option<(Receiver<Msg>, Arc<AtomicBool>)>,
@@ -171,6 +176,7 @@ pub struct App {
     view: View,
     disk_view: View,
     targets: Targets,
+    feedback: feedback::Feedback,
     mouse: Option<Position>,
     /// The last click on a row or a tile, for the second one of a double click.
     clicked: Option<(Instant, Hit)>,
@@ -194,12 +200,11 @@ impl App {
             history_scroll: 0,
             smartctl: Default::default(),
             health: None,
-            health_view: drives::View::default(),
+            health_flow: drives::Flow::default(),
             bench: bench::Panel::default(),
             checking: None,
             health_scroll: 0,
             drive_row: 0,
-            health_page: 1,
             health_more: false,
             defer_scan: matches!(start, Start::Health | Start::Benchmark(_)),
             scan: None,
@@ -216,6 +221,7 @@ impl App {
             place: Cell::new(None),
             drag: None,
             targets: Targets::default(),
+            feedback: feedback::Feedback::default(),
             mouse: None,
             clicked: None,
             config,
@@ -261,6 +267,7 @@ impl App {
         loop {
             self.receive();
             if let Some(then) = self.unlock.take() {
+                self.clear_pointer();
                 drop(mouse);
                 ratatui::restore();
                 let ok = if then == Unlock::Check {
@@ -284,29 +291,24 @@ impl App {
                     }
                 }
             }
+            self.feedback.expire(Instant::now());
             terminal.draw(|f| self.draw(f))?;
-            let busy = self.busy();
-            if !event::poll(Duration::from_millis(if busy { 80 } else { 500 }))? {
-                self.tick += 1;
-                continue;
-            }
-            // The mouse sends more events than are worth a frame each.
+            let next = Instant::now() + Duration::from_millis(if self.busy() { 80 } else { 500 });
+            let mut redraw = false;
             loop {
-                let quit = match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
-                    Event::Mouse(m) if self.mouse(m) => return Ok(self.freed),
-                    Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => {
-                        if event::poll(Duration::ZERO)? {
-                            continue;
-                        }
-                        false
+                // Motion within one target must not postpone a scan update or a press timeout.
+                let wait = self.feedback.timeout(next.saturating_duration_since(Instant::now()));
+                if wait.is_zero() || !event::poll(if redraw { Duration::ZERO } else { wait })? {
+                    if Instant::now() >= next {
+                        self.tick += 1;
                     }
-                    _ => false,
-                };
-                if quit {
-                    return Ok(self.freed);
+                    break;
                 }
-                break;
+                match self.input(event::read()?) {
+                    input::Response::Quit => return Ok(self.freed),
+                    input::Response::Motion(changed) => redraw |= changed,
+                    input::Response::Redraw => break,
+                }
             }
         }
     }
@@ -337,6 +339,7 @@ impl App {
     }
 
     fn receive(&mut self) {
+        let mode = self.input_mode();
         self.bench.receive(&self.config.home);
         if self.smartctl.poll() {
             self.check_health(false);
@@ -351,10 +354,9 @@ impl App {
                         .and_then(|old| old.devices.get(self.drive_row.checked_sub(1)?))
                         .and_then(|old| report.devices.iter().position(|d| d.reading.device == old.reading.device))
                         .map_or(0, |i| i + 1);
+                    self.health_flow.refresh(self.health.as_ref(), &report);
+                    self.health_scroll = 0;
                     self.health = Some(report);
-                    if self.drive_row == 0 {
-                        self.health_view = drives::View::Summary;
-                    }
                     self.checking = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -395,6 +397,9 @@ impl App {
             self.state.save_day(self.disk.used, sizes);
         }
         self.receive_removed();
+        if mode != self.input_mode() {
+            self.clear_pointer();
+        }
     }
 }
 

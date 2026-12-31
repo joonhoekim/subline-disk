@@ -1,9 +1,12 @@
 //! Benchmark navigation and confirmation. Only the confirmation state accepts a start key.
 mod draw;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 
-use ratatui::crossterm::event::KeyCode;
+use super::text::{Refused, TextField};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::benchmark::{self, Plan, Profile, Run, Running, Settings};
 
@@ -11,7 +14,7 @@ use crate::benchmark::{self, Plan, Profile, Run, Running, Settings};
 enum State {
     #[default]
     Setup,
-    Folder(String),
+    Folder(TextField),
     Confirm(Plan),
     Testing(Running),
     History(usize),
@@ -36,6 +39,14 @@ pub(super) struct Panel {
     message: Option<String>,
     scroll: usize,
     page: usize,
+}
+
+fn folder_error(error: Refused) -> String {
+    match error {
+        Refused::Control => "Enter a single path without control characters.",
+        Refused::TooLong => "The path is too long.",
+    }
+    .into()
 }
 
 impl Panel {
@@ -109,20 +120,24 @@ impl Panel {
         }
     }
 
-    pub fn key(&mut self, code: KeyCode) {
+    pub fn paste(&mut self, text: &str) {
+        if let State::Folder(input) = &mut self.state {
+            self.message = input.insert(text).err().map(folder_error);
+        }
+    }
+
+    pub fn key(&mut self, key: impl Into<KeyEvent>) {
+        let key = key.into();
+        let code = key.code;
         if let State::Folder(input) = &mut self.state {
             self.message = None;
             match code {
                 KeyCode::Esc => self.state = State::Setup,
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() => input.push(c),
                 KeyCode::Enter => {
-                    let path = input.clone();
+                    let path = input.to_string();
                     self.choose_folder(&path);
                 }
-                _ => {}
+                _ => self.message = input.key(&key).err().map(folder_error),
             }
             return;
         }
@@ -171,7 +186,7 @@ impl Panel {
             return;
         }
         match code {
-            KeyCode::Char('f') => self.state = State::Folder(String::new()),
+            KeyCode::Char('f') => self.state = State::Folder(TextField::default()),
             KeyCode::Char('h') if self.runs.is_empty() => self.message = Some("No benchmarks saved yet.".into()),
             KeyCode::Char('h') => self.state = State::History(0),
             KeyCode::Char('p') => {

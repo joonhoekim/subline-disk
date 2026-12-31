@@ -7,8 +7,12 @@ pub(super) fn describe(a: &Attribute) -> String {
     match (a.value, a.threshold) {
         (_, Some(0)) => text.push_str(" No active threshold."),
         (Some(value @ 1..=254), Some(limit @ 1..=254)) => {
-            let relation = super::relation(value, limit);
-            text.push_str(&format!(" Normalized value {value} is {relation} the threshold of {limit}."));
+            let sign = match value.cmp(&limit) {
+                std::cmp::Ordering::Less => "<",
+                std::cmp::Ordering::Equal => "=",
+                std::cmp::Ordering::Greater => ">",
+            };
+            text.push_str(&format!(" Normalized {value} {sign} {limit}."));
             if value > limit && a.worst.is_some_and(|worst| (1..=limit).contains(&worst)) {
                 text.push_str(" The worst value reached the threshold.");
             }
@@ -29,10 +33,10 @@ fn measurement(name: &str, raw: &str) -> String {
         Err(_) => format!("Counts {unit}s {detail}. Raw format varies by model."),
     };
     let label = match name {
-        "Reallocated_Sector_Ct" | "Reallocated_Sector_Count" => return count("sector", "remapped to spares"),
+        "Reallocated_Sector_Ct" | "Reallocated_Sector_Count" => return count("sector", "remapped"),
         "Reallocated_Event_Count" | "Reallocation_Event_Count" => return count("attempt", "to remap sectors"),
         "Current_Pending_Sector" | "Current_Pending_Sector_Count" => {
-            return count("sector", "awaiting possible remapping");
+            return count("sector", "awaiting remap");
         }
         "Offline_Uncorrectable" | "Offline_Uncorrectable_Sector_Ct" => {
             return count("uncorrectable sector", "found during offline checks");
