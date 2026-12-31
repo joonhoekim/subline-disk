@@ -138,6 +138,8 @@ fn configure(cmd: &mut Command, settings: Settings, job: Job) {
         "--name=benchmark",
         "--thread=1",
         "--direct=1",
+        // Darwin rejects disk_util even when it is explicitly disabled.
+        #[cfg(target_os = "linux")]
         "--disk_util=0",
         "--allow_file_create=0",
         "--create_on_open=1",
@@ -236,6 +238,7 @@ mod tests {
             let mut cmd = Command::new("fio");
             configure(&mut cmd, settings, job);
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert_eq!(args.contains(&"--disk_util=0"), cfg!(target_os = "linux"));
             for expected in [
                 "--filename=workload",
                 "--direct=1",

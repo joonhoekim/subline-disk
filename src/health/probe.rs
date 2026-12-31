@@ -10,7 +10,59 @@ use serde_json::Value;
 use super::{Reading, smart};
 
 pub(super) fn collect(elevated: bool, temporary: Option<&Path>) -> Result<Vec<Reading>, String> {
-    collect_with(elevated, temporary.unwrap_or(Path::new("smartctl")), |cmd| run(cmd, Duration::from_secs(10)))
+    let readings =
+        collect_with(elevated, temporary.unwrap_or(Path::new("smartctl")), |cmd| run(cmd, Duration::from_secs(10)))?;
+    #[cfg(target_os = "macos")]
+    let readings = macos_nvme(readings);
+    Ok(readings)
+}
+
+// Apple NVMe controllers can omit capacity from SMART. Query the system
+// inventory once, without elevation, and keep SMART usable if it fails.
+#[cfg(target_os = "macos")]
+fn macos_nvme(mut readings: Vec<Reading>) -> Vec<Reading> {
+    if readings.iter().any(|r| {
+        r.serial.is_some()
+            && (r.device.starts_with("IOService:/")
+                || (r.protocol.as_deref() == Some("NVMe") && r.capacity_bytes.is_none()))
+    }) && let Ok(inventory) =
+        run(Command::new("/usr/sbin/system_profiler").args(["SPNVMeDataType", "-json"]), Duration::from_secs(5))
+    {
+        for reading in &mut readings {
+            apply_nvme_inventory(reading, &inventory);
+        }
+    }
+    readings
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn apply_nvme_inventory(reading: &mut Reading, inventory: &Value) {
+    let Some(serial) = reading.serial.as_deref().filter(|s| !s.is_empty()) else { return };
+    let mut matches = inventory["SPNVMeDataType"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group["_items"].as_array().into_iter().flatten())
+        .filter(|disk| disk["device_serial"].as_str().map(str::trim) == Some(serial));
+    let Some(disk) = matches.next() else { return };
+    if matches.next().is_some() {
+        return;
+    }
+    let Some(name) = disk["bsd_name"]
+        .as_str()
+        .filter(|s| s.strip_prefix("disk").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+    else {
+        return;
+    };
+    let device = format!("/dev/{name}");
+    if reading.device.starts_with("IOService:/") {
+        reading.device = device;
+    } else if reading.device != device {
+        return;
+    }
+    if reading.capacity_bytes.is_none() {
+        reading.capacity_bytes = disk["size_in_bytes"].as_u64().filter(|&size| size > 0);
+    }
 }
 
 fn collect_with(
@@ -29,7 +81,10 @@ fn collect_with(
     let scan = run(smartctl().args(["--scan", "-j"]))?;
     let mut readings = Vec::new();
     for entry in scan["devices"].as_array().into_iter().flatten() {
-        let Some(device) = entry["name"].as_str().filter(|name| name.starts_with("/dev/")) else {
+        // smartctl on Apple silicon can return an I/O Registry path instead of a BSD device node.
+        let Some(device) = entry["name"].as_str().filter(|name| {
+            (name.starts_with("/dev/") || name.starts_with("IOService:/")) && !name.contains(char::is_control)
+        }) else {
             continue;
         };
         let mut cmd = smartctl();
@@ -82,6 +137,35 @@ fn run(cmd: &mut Command, timeout: Duration) -> Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn apple_nvme_paths_are_passed_intact_and_matched_to_one_physical_disk() {
+        let path = "IOService:/AppleARMPE/RTBuddy(ANS2)/Controller/NS_01@1";
+        let mut readings = collect_with(false, Path::new("smartctl"), |cmd| {
+            if cmd.get_args().next().unwrap() == "--scan" {
+                return Ok(json!({"devices":[{"name":path,"type":"nvme"},{"name":"IOService:bad"}]}));
+            }
+            assert_eq!(cmd.get_args().last().unwrap(), path);
+            Ok(json!({"serial_number":"test-id", "smart_status":{"passed":true}}))
+        })
+        .unwrap();
+        assert_eq!(readings.len(), 1);
+        let r = &mut readings[0];
+        assert_eq!(r.passed, Some(true));
+        let disk = json!({"device_serial":"test-id","bsd_name":"disk2","size_in_bytes":251000193024_u64});
+        let inventory = |items: Value| json!({"SPNVMeDataType":[{"_items":items}]});
+        apply_nvme_inventory(r, &inventory(json!([disk, disk])));
+        assert_eq!(r.device, path);
+        assert_eq!(r.capacity_bytes, None);
+        let report = inventory(json!([{"device_serial":"different","bsd_name":"disk1"},disk]));
+        apply_nvme_inventory(r, &report);
+        assert_eq!(r.device, "/dev/disk2");
+        assert_eq!(r.capacity_bytes, Some(251000193024));
+        r.capacity_bytes = Some(123);
+        apply_nvme_inventory(r, &report);
+        assert_eq!(r.capacity_bytes, Some(123));
+        assert!(!serde_json::to_string(r).unwrap().contains("test-id"));
+    }
 
     #[test]
     fn scan_and_reads_use_the_same_privileges() {
